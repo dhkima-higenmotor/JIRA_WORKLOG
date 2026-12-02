@@ -12,6 +12,7 @@ wheels/
 # User Profile
 jira_api_email.txt*
 jira_api_token.txt*
+ui_prefs.json
 output/
 uv.lock
 .python-version

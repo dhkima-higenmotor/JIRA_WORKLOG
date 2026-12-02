@@ -1,5 +1,7 @@
 import threading
 import calendar
+import json
+import math
 import re
 import os
 
@@ -74,6 +76,147 @@ def _get_system_font_family(root=None) -> str:
 _APP_FONTS: dict = {}
 
 
+# ---------------------------------------------------------------------------
+# 글꼴 크기(화면 배율) 설정
+#   앱 전체 폰트는 App* 네임드 폰트만 사용하므로, 배율(font_scale)을 바꾸면
+#   네임드 폰트 크기와 ttk 지표(padding / rowheight 등)를 함께 다시 계산해
+#   전체 UI(메인 창 + 팝업)를 즉시 갱신할 수 있다.
+#   100% = 기존 크기, 기본값은 150%(기존 대비 1.5배).
+# ---------------------------------------------------------------------------
+DEFAULT_FONT_SCALE = 1.5
+MIN_FONT_SCALE = 0.8
+MAX_FONT_SCALE = 2.5
+FONT_SCALE_STEP = 0.1
+# 콤보박스에 노출하는 배율 후보(%)
+FONT_SCALE_CHOICES = list(range(80, 251, 10))
+
+# 기준(100%) 폰트 크기(pt)
+BASE_FONT_SIZES = {
+    "AppDefault": 10,
+    "AppBold": 10,
+    "AppSmall": 9,
+    "AppSmallBold": 9,
+    "AppTiny": 8,
+    "AppSubtitle": 11,
+    "AppTitle": 14,
+    "AppLarge": 16,
+}
+BOLD_FONT_NAMES = {"AppBold", "AppSmallBold", "AppSubtitle", "AppTitle", "AppLarge"}
+
+# 기준(100%) 창 크기 / 최소 크기 (px)
+BASE_WINDOW_SIZE = (1000, 300)
+BASE_WINDOW_MIN_SIZE = (600, 280)
+
+# 사용자 설정 저장 파일 (앱 폴더 기준, git 추적 제외)
+PREFS_FILENAME = "ui_prefs.json"
+
+# 현재 배율 (100% = 1.0). 시작 시 ui_prefs.json 에서 복원한다.
+_app_font_scale = DEFAULT_FONT_SCALE
+
+
+def _clamp_scale(scale) -> float:
+    """배율 값을 허용 범위로 제한한다."""
+    try:
+        value = float(scale)
+    except (TypeError, ValueError):
+        return DEFAULT_FONT_SCALE
+    return max(MIN_FONT_SCALE, min(MAX_FONT_SCALE, value))
+
+
+def _px(value, scale=None) -> int:
+    """기준(100%) 픽셀 치수를 현재 배율에 맞게 변환한다."""
+    s = _app_font_scale if scale is None else scale
+    return max(1, int(math.floor(float(value) * s + 0.5)))
+
+
+def _scaled_font_size(base_size, scale=None) -> int:
+    """기준(100%) 폰트 크기(pt)를 현재 배율에 맞게 변환한다."""
+    s = _app_font_scale if scale is None else scale
+    return max(7, int(math.floor(float(base_size) * s + 0.5)))
+
+
+def _prefs_path() -> Path:
+    return Path(__file__).resolve().parent / PREFS_FILENAME
+
+
+def load_font_scale() -> float:
+    """저장된 글꼴 배율을 읽는다. 없거나 손상되면 기본값(150%)을 쓴다."""
+    try:
+        data = json.loads(_prefs_path().read_text(encoding="utf-8"))
+        return _clamp_scale(data.get("font_scale", DEFAULT_FONT_SCALE))
+    except Exception:
+        return DEFAULT_FONT_SCALE
+
+
+def save_font_scale(scale) -> None:
+    """글꼴 배율을 ui_prefs.json 에 저장한다 (다른 설정은 보존)."""
+    try:
+        path = _prefs_path()
+        data = {}
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["font_scale"] = round(_clamp_scale(scale), 3)
+        path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _scaled_dialog_size(win, base_w, base_h):
+    """팝업 크기를 배율에 맞게 변환하되 화면 크기를 넘지 않도록 제한한다."""
+    width = min(_px(base_w), max(320, win.winfo_screenwidth() - 60))
+    height = min(_px(base_h), max(240, win.winfo_screenheight() - 120))
+    return width, height
+
+
+def _reapply_treeview_scale(widget, scale=None) -> None:
+    """Treeview 컬럼 폭/최소폭을 배율에 맞춰 다시 적용한다.
+
+    최초 호출 시점의 폭을 기준값으로 위젯에 기억해 두므로, 배율을 여러 번
+    바꿔도 폭이 누적해서 커지거나 작아지지 않는다.
+    """
+    s = _app_font_scale if scale is None else scale
+    stack = [widget]
+    while stack:
+        node = stack.pop()
+        try:
+            children = node.winfo_children()
+        except Exception:
+            children = []
+        stack.extend(children)
+        if not isinstance(node, ttk.Treeview):
+            continue
+        try:
+            columns = node["columns"]
+        except Exception:
+            continue
+        base = getattr(node, "_base_col_widths", None)
+        if not base:
+            base = {}
+            for col in columns:
+                base[col] = (
+                    int(node.column(col, "width")),
+                    int(node.column(col, "minwidth")),
+                )
+            node._base_col_widths = base
+        for col, (base_width, base_minwidth) in base.items():
+            try:
+                node.column(
+                    col,
+                    width=max(24, _px(base_width, s)),
+                    minwidth=max(20, _px(base_minwidth, s)),
+                )
+            except tk.TclError:
+                pass
+
+
 def _ensure_named_font(name: str, family: str, size: int, weight: str = "normal"):
     if name in _APP_FONTS:
         try:
@@ -92,23 +235,27 @@ def _ensure_named_font(name: str, family: str, size: int, weight: str = "normal"
         return f
 
 
-def setup_modern_ttk_style(root) -> str:
+def setup_modern_ttk_style(root, scale=None) -> str:
     """clam 기반 flat modern 스타일을 적용하고 시스템 폰트를 통일한다.
+
+    Args:
+        root: Tk 루트(또는 Toplevel).
+        scale: 적용할 글꼴 배율(1.0 = 100%). 생략하면 현재 배율을 사용한다.
+            이미 만들어진 위젯에도 즉시 반영되므로 런타임 배율 변경에
+            그대로 다시 호출할 수 있다.
 
     Returns:
         확정된 시스템 폰트 패밀리명.
     """
+    if scale is None:
+        scale = _app_font_scale
+
     family = _get_system_font_family(root)
 
     # 시스템 폰트 기반 네임드 폰트 (앱 전체가 이것만 사용)
-    _ensure_named_font("AppDefault", family, 10)
-    _ensure_named_font("AppBold", family, 10, "bold")
-    _ensure_named_font("AppSmall", family, 9)
-    _ensure_named_font("AppSmallBold", family, 9, "bold")
-    _ensure_named_font("AppTiny", family, 8)
-    _ensure_named_font("AppSubtitle", family, 11, "bold")
-    _ensure_named_font("AppTitle", family, 14, "bold")
-    _ensure_named_font("AppLarge", family, 16, "bold")
+    for name, base_size in BASE_FONT_SIZES.items():
+        weight = "bold" if name in BOLD_FONT_NAMES else "normal"
+        _ensure_named_font(name, family, _scaled_font_size(base_size, scale), weight)
 
     # 폰트가 지정되지 않은 모든 위젯의 기본값 = 시스템 폰트
     try:
@@ -124,6 +271,12 @@ def setup_modern_ttk_style(root) -> str:
     except Exception:
         pass
 
+    # 배율이 적용된 지표값 (100% 기준 px * scale)
+    pad_button = (_px(10, scale), _px(6, scale))
+    pad_primary = (_px(12, scale), _px(6, scale))
+    pad_field = _px(4, scale)
+    row_height = _px(24, scale)
+
     # 기본 컨테이너 / 라벨 (flat)
     style.configure("TFrame", background=APP_BG, borderwidth=0)
     style.configure("Card.TFrame", background=APP_CARD_BG, borderwidth=1,
@@ -138,13 +291,13 @@ def setup_modern_ttk_style(root) -> str:
     # 버튼 (flat, 테두리 없음)
     style.configure("TButton", background=APP_BTN_BG, foreground=APP_TEXT,
                     borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
-                    padding=(10, 6), font="AppDefault")
+                    padding=pad_button, font="AppDefault")
     style.map("TButton",
               background=[("active", APP_BTN_BG_ACTIVE), ("disabled", APP_BG)],
               foreground=[("disabled", "#9ca3af")])
     style.configure("Primary.TButton", background=APP_ACCENT, foreground="#ffffff",
                     borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
-                    padding=(12, 6), font="AppBold")
+                    padding=pad_primary, font="AppBold")
     style.map("Primary.TButton",
               background=[("active", APP_ACCENT_DARK), ("disabled", APP_BG)],
               foreground=[("disabled", "#9ca3af")])
@@ -153,13 +306,13 @@ def setup_modern_ttk_style(root) -> str:
     style.configure("TEntry", fieldbackground=APP_CARD_BG, background=APP_CARD_BG,
                     foreground=APP_TEXT, insertcolor=APP_TEXT,
                     borderwidth=1, relief="solid", bordercolor=APP_BORDER,
-                    padding=4, font="AppDefault")
+                    padding=pad_field, font="AppDefault")
     style.map("TEntry", bordercolor=[("focus", APP_ACCENT)])
     style.configure("TCombobox", fieldbackground=APP_CARD_BG, background=APP_BTN_BG,
                     foreground=APP_TEXT, selectbackground=APP_ACCENT_BG,
                     selectforeground=APP_ACCENT_FG,
                     borderwidth=1, relief="solid", bordercolor=APP_BORDER,
-                    padding=4, font="AppDefault", arrowsize=14)
+                    padding=pad_field, font="AppDefault", arrowsize=_px(14, scale))
     style.map("TCombobox",
               fieldbackground=[("readonly", APP_CARD_BG), ("disabled", APP_BG)],
               foreground=[("disabled", "#9ca3af")],
@@ -175,41 +328,43 @@ def setup_modern_ttk_style(root) -> str:
     style.configure("TSpinbox", fieldbackground=APP_CARD_BG, background=APP_CARD_BG,
                     foreground=APP_TEXT, insertcolor=APP_TEXT,
                     borderwidth=1, relief="solid", bordercolor=APP_BORDER,
-                    padding=4, font="AppLarge", arrowsize=12)
+                    padding=pad_field, font="AppLarge", arrowsize=_px(12, scale))
 
     # Treeview (flat 헤더 + 넓은 행간)
     style.configure("Treeview", background=APP_CARD_BG, fieldbackground=APP_CARD_BG,
-                    foreground=APP_TEXT, font="AppDefault", rowheight=24,
+                    foreground=APP_TEXT, font="AppDefault", rowheight=row_height,
                     borderwidth=0, relief="flat")
     style.configure("Treeview.Heading", background=APP_BG, foreground="#374151",
-                    font="AppBold", relief="flat", borderwidth=0, padding=6)
+                    font="AppBold", relief="flat", borderwidth=0, padding=_px(6, scale))
     style.map("Treeview.Heading", background=[("active", APP_BTN_BG_ACTIVE)])
     style.map("Treeview",
               background=[("selected", APP_ACCENT_BG)],
               foreground=[("selected", APP_ACCENT_FG)])
     style.configure("TScrollbar", troughcolor=APP_BG, background="#d1d5db",
                     bordercolor=APP_BG, lightcolor="#d1d5db", darkcolor="#d1d5db",
-                    arrowcolor="#4b5563", gripcount=0, arrowsize=11, relief="flat")
+                    arrowcolor="#4b5563", gripcount=0, arrowsize=_px(11, scale), relief="flat")
 
     # 달력 날짜 셀 (ttk 버튼 스타일)
+    pad_calendar = _px(2, scale)
     style.configure("Calendar.TButton", background=APP_CARD_BG, foreground=APP_TEXT,
                     borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
-                    padding=2, font="AppSmall", anchor="center")
+                    padding=pad_calendar, font="AppSmall", anchor="center")
     style.map("Calendar.TButton", background=[("active", APP_BTN_BG_ACTIVE)])
     style.configure("CalendarSat.TButton", background=APP_CARD_BG, foreground="#2563eb",
                     borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
-                    padding=2, font="AppSmall", anchor="center")
+                    padding=pad_calendar, font="AppSmall", anchor="center")
     style.map("CalendarSat.TButton", background=[("active", "#dbeafe")])
     style.configure("CalendarSun.TButton", background=APP_CARD_BG, foreground="#dc2626",
                     borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
-                    padding=2, font="AppSmall", anchor="center")
+                    padding=pad_calendar, font="AppSmall", anchor="center")
     style.map("CalendarSun.TButton", background=[("active", "#fee2e2")])
     style.configure("CalendarSelected.TButton", background=APP_ACCENT, foreground="#ffffff",
                     borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
-                    padding=2, font="AppSmallBold", anchor="center")
+                    padding=pad_calendar, font="AppSmallBold", anchor="center")
     style.map("CalendarSelected.TButton", background=[("active", APP_ACCENT_DARK)])
 
     return family
+
 
 BASE_URL = "https://higen-rnd.atlassian.net/rest/api/3/"
 AGILE_BASE = "https://higen-rnd.atlassian.net/rest/agile/1.0/"
@@ -649,13 +804,14 @@ class DatePickerDialog(tk.Toplevel):
         self.configure(bg=APP_BG)
         
         # Center the dialog on parent
+        width, height = _scaled_dialog_size(self, 320, 290)
         parent_x = parent.winfo_rootx()
         parent_y = parent.winfo_rooty()
         parent_w = parent.winfo_width()
         parent_h = parent.winfo_height()
-        x = parent_x + (parent_w - 320) // 2
-        y = parent_y + (parent_h - 290) // 2
-        self.geometry(f"320x290+{max(0, x)}+{max(0, y)}")
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
         
         if initial_date is None:
             initial_date = datetime.today().date()
@@ -793,13 +949,14 @@ class TimePickerDialog(tk.Toplevel):
         self.resizable(False, False)
         self.configure(bg=APP_BG)
         
+        width, height = _scaled_dialog_size(self, 220, 180)
         parent_x = parent.winfo_rootx()
         parent_y = parent.winfo_rooty()
         parent_w = parent.winfo_width()
         parent_h = parent.winfo_height()
-        x = parent_x + (parent_w - 220) // 2
-        y = parent_y + (parent_h - 180) // 2
-        self.geometry(f"220x180+{max(0, x)}+{max(0, y)}")
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
         
         if initial_time is None:
             initial_time = datetime.now().time()
@@ -927,13 +1084,14 @@ class LogWorkDialog(tk.Toplevel):
         self.resizable(False, False)
         self.configure(bg=APP_BG)
 
+        width, height = _scaled_dialog_size(self, 430, 330)
         parent_x = parent.winfo_rootx()
         parent_y = parent.winfo_rooty()
         parent_w = parent.winfo_width()
         parent_h = parent.winfo_height()
-        x = parent_x + (parent_w - 430) // 2
-        y = parent_y + (parent_h - 330) // 2
-        self.geometry(f"430x330+{max(0, x)}+{max(0, y)}")
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
 
         self._issue_key = issue_key
         self._on_created = on_created
@@ -1020,13 +1178,14 @@ class AddWorkItemDialog(tk.Toplevel):
         self.resizable(False, False)
         self.configure(bg=APP_BG)
 
+        width, height = _scaled_dialog_size(self, 430, 260)
         parent_x = parent.winfo_rootx()
         parent_y = parent.winfo_rooty()
         parent_w = parent.winfo_width()
         parent_h = parent.winfo_height()
-        x = parent_x + (parent_w - 430) // 2
-        y = parent_y + (parent_h - 260) // 2
-        self.geometry(f"430x260+{max(0, x)}+{max(0, y)}")
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
 
         self._project_key = project_key
         self._current_user_name = (current_user_name or "").strip()
@@ -1071,7 +1230,8 @@ class AddWorkItemDialog(tk.Toplevel):
 
         who = self._current_user_name or "현재 로그인 사용자"
         info_lbl = ttk.Label(frm, text=f"Reporter, Assignee, Team은 {who} 기준으로 자동 지정됩니다.",
-                             foreground="gray", font="AppTiny", wraplength=390, justify=tk.LEFT)
+                             foreground="gray", font="AppTiny",
+                             wraplength=_px(390), justify=tk.LEFT)
         info_lbl.pack(anchor=tk.W, pady=(5, 10))
 
         btn_frame = ttk.Frame(frm)
@@ -1124,7 +1284,7 @@ class SearchSelectDialog(tk.Toplevel):
         self.title(title)
         self.transient(parent)
         self.grab_set()
-        self.minsize(520, 380)
+        self.minsize(_px(520), _px(380))
         self.configure(bg=APP_BG)
 
         self.result = None
@@ -1143,7 +1303,7 @@ class SearchSelectDialog(tk.Toplevel):
         self.bind("<Escape>", lambda event: self._on_escape())
 
     def _place_window(self, parent):
-        width, height = 640, 470
+        width, height = _scaled_dialog_size(self, 640, 470)
         try:
             px, py = parent.winfo_rootx(), parent.winfo_rooty()
             pw, ph = parent.winfo_width(), parent.winfo_height()
@@ -1197,6 +1357,9 @@ class SearchSelectDialog(tk.Toplevel):
         ysb.grid(row=0, column=1, sticky="ns")
         table.rowconfigure(0, weight=1)
         table.columnconfigure(0, weight=1)
+
+        # 컬럼 폭을 현재 글꼴 배율에 맞춰 확장
+        _reapply_treeview_scale(self.tree)
 
         footer = ttk.Frame(frm)
         footer.pack(fill=tk.X, pady=(8, 0))
@@ -1434,13 +1597,14 @@ class LogWorkPopup(tk.Toplevel):
         self.resizable(False, False)
         self.configure(bg=APP_BG)
 
+        width, height = _scaled_dialog_size(self, 560, 310)
         parent_x = parent.winfo_rootx()
         parent_y = parent.winfo_rooty()
         parent_w = parent.winfo_width()
         parent_h = parent.winfo_height()
-        x = parent_x + (parent_w - 560) // 2
-        y = parent_y + (parent_h - 310) // 2
-        self.geometry(f"560x310+{max(0, x)}+{max(0, y)}")
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
 
         self._session = session
         self._api_token = api_token
@@ -1903,13 +2067,14 @@ class JiraMemberAdderDialog(tk.Toplevel):
         self.resizable(False, False)
         self.configure(bg=APP_BG)
 
+        width, height = _scaled_dialog_size(self, 450, 260)
         parent_x = parent.winfo_rootx()
         parent_y = parent.winfo_rooty()
         parent_w = parent.winfo_width()
         parent_h = parent.winfo_height()
-        x = parent_x + (parent_w - 450) // 2
-        y = parent_y + (parent_h - 260) // 2
-        self.geometry(f"450x260+{max(0, x)}+{max(0, y)}")
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
 
         self.parent = parent
         self.success = False
@@ -1982,10 +2147,14 @@ class JiraMemberAdderDialog(tk.Toplevel):
 class JiraWorklogGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        setup_modern_ttk_style(self)
+        # 저장된 글꼴 배율(기본 150%)을 먼저 복원한 뒤 스타일을 적용한다.
+        global _app_font_scale
+        _app_font_scale = load_font_scale()
+        setup_modern_ttk_style(self, _app_font_scale)
         self.title("JIRA_WORKLOG 조회 프로그램")
-        self.geometry("1000x300")
-        self.minsize(600, 300)
+        width, height = self._initial_window_size()
+        self.geometry(f"{width}x{height}")
+        self.minsize(*self._min_window_size())
         self._worker = None
         self._df_display = pd.DataFrame()
         self._entry_popup = None
@@ -2059,6 +2228,137 @@ class JiraWorklogGUI(tk.Tk):
         self.entry_date.insert(0, date.today().isoformat())
         self.entry_date.config(state="readonly")
 
+        # 테이블 컬럼 폭을 현재 배율에 맞추고, 배율 변경 단축키를 등록
+        _reapply_treeview_scale(self)
+        self._bind_font_scale_shortcuts()
+        # 상단 툴바가 잘리지 않도록 요청 폭만큼 창을 넓힌다.
+        self._fit_initial_window()
+
+    # ------------------------------------------------------------------
+    # 창 크기 도우미
+    # ------------------------------------------------------------------
+    def _initial_window_size(self):
+        """배율이 적용된 시작 창 크기 (화면 크기를 넘지 않도록 제한)."""
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        width = min(_px(BASE_WINDOW_SIZE[0]), max(640, screen_w - 80))
+        height = min(_px(BASE_WINDOW_SIZE[1]), max(320, screen_h - 160))
+        return width, height
+
+    def _min_window_size(self):
+        """배율이 적용된 최소 창 크기."""
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        return (
+            min(_px(BASE_WINDOW_MIN_SIZE[0]), max(480, screen_w - 80)),
+            min(_px(BASE_WINDOW_MIN_SIZE[1]), max(260, screen_h - 160)),
+        )
+
+    def _fit_initial_window(self):
+        """배율 적용 후 위젯이 요구하는 폭/높이만큼 창을 키운다.
+
+        상단 툴바 버튼이 창 밖으로 잘리는 것을 막기 위한 것으로,
+        화면 크기를 넘지 않는 선에서만 늘린다.
+        """
+        try:
+            self.update_idletasks()
+            width = max(self.winfo_width(), self.winfo_reqwidth())
+            height = max(self.winfo_height(), self.winfo_reqheight())
+        except tk.TclError:
+            return
+        width = min(width, max(640, self.winfo_screenwidth() - 80))
+        height = min(height, max(320, self.winfo_screenheight() - 160))
+        self.geometry(f"{width}x{height}")
+
+    # ------------------------------------------------------------------
+    # 글꼴 크기(화면 배율) 변경
+    # ------------------------------------------------------------------
+    def _bind_font_scale_shortcuts(self):
+        """Ctrl +/- 및 Ctrl+0 으로 글꼴 크기를 바꾸는 전역 단축키."""
+        shortcuts = {
+            "<Control-plus>": FONT_SCALE_STEP,
+            "<Control-equal>": FONT_SCALE_STEP,
+            "<Control-KP_Add>": FONT_SCALE_STEP,
+            "<Control-minus>": -FONT_SCALE_STEP,
+            "<Control-KP_Subtract>": -FONT_SCALE_STEP,
+            "<Control-Key-0>": None,
+            "<Control-KP_0>": None,
+        }
+        for sequence, delta in shortcuts.items():
+            try:
+                self.bind_all(sequence, lambda event, d=delta: self._on_font_scale_shortcut(d))
+            except tk.TclError:
+                pass
+
+    def _on_font_scale_shortcut(self, delta):
+        # 팝업(모달)이 떠 있는 동안에는 팝업 크기가 배율을 따라가지 못하므로
+        # 단축키를 무시해 레이아웃이 깨지지 않게 한다.
+        try:
+            if self.grab_current() is not None:
+                return "break"
+        except tk.TclError:
+            return "break"
+        if delta is None:
+            self.apply_font_scale(DEFAULT_FONT_SCALE)
+        else:
+            self.apply_font_scale(_app_font_scale + delta)
+        return "break"
+
+    def _sync_font_scale_widget(self):
+        """콤보박스 표시값을 현재 배율과 맞춘다."""
+        combo = getattr(self, "cbo_font_scale", None)
+        if combo is None:
+            return
+        try:
+            combo.set(f"{int(round(_app_font_scale * 100))}%")
+        except Exception:
+            pass
+
+    def _on_font_scale_select(self, event=None):
+        raw = str(self.cbo_font_scale.get()).strip().rstrip("%")
+        try:
+            scale = float(raw) / 100.0
+        except ValueError:
+            return
+        self.apply_font_scale(scale)
+
+    def apply_font_scale(self, scale, resize_window=True):
+        """글꼴 배율을 적용한다.
+
+        네임드 폰트 크기 + ttk 지표 + Treeview 컬럼 폭 + 창 크기를 함께
+        조정하고, ui_prefs.json 에 저장해 다음 실행에도 유지한다.
+        """
+        global _app_font_scale
+        new_scale = _clamp_scale(scale)
+        old_scale = _app_font_scale
+        if abs(new_scale - old_scale) > 1e-9:
+            _app_font_scale = new_scale
+            setup_modern_ttk_style(self, new_scale)
+            _reapply_treeview_scale(self, new_scale)
+            if resize_window:
+                self._resize_window_for_scale(old_scale, new_scale)
+                self._fit_initial_window()
+        self._sync_font_scale_widget()
+        save_font_scale(new_scale)
+
+    def _resize_window_for_scale(self, old_scale, new_scale):
+        """현재 창 크기를 배율 변화 비율만큼 함께 조정한다."""
+        try:
+            if self.state() == "zoomed":
+                self.minsize(*self._min_window_size())
+                return
+            ratio = (new_scale / old_scale) if old_scale else 1.0
+            width = int(self.winfo_width() * ratio)
+            height = int(self.winfo_height() * ratio)
+        except tk.TclError:
+            return
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        width = max(480, min(width, max(640, screen_w - 80)))
+        height = max(260, min(height, max(320, screen_h - 160)))
+        self.geometry(f"{width}x{height}")
+        self.minsize(*self._min_window_size())
+
     def _check_and_load_members(self):
         self._members = []
         if self._session:
@@ -2104,6 +2404,19 @@ class JiraWorklogGUI(tk.Tk):
 
         self.progress = ttk.Label(frm, text="●", font="AppLarge", foreground="green")
         self.progress.pack(side=tk.RIGHT, padx=(10, 0))
+
+        # 글자 크기(배율) 선택: 메인 창 + 팝업 전체에 즉시 적용되고 저장된다.
+        self.cbo_font_scale = ttk.Combobox(
+            frm,
+            width=6,
+            state="readonly",
+            justify=tk.CENTER,
+            values=[f"{pct}%" for pct in FONT_SCALE_CHOICES],
+        )
+        self.cbo_font_scale.pack(side=tk.RIGHT)
+        self.cbo_font_scale.bind("<<ComboboxSelected>>", self._on_font_scale_select)
+        ttk.Label(frm, text="글자 크기").pack(side=tk.RIGHT, padx=(12, 4))
+        self._sync_font_scale_widget()
 
     def _build_table(self):
         frm = ttk.Frame(self, padding=(10, 5, 10, 5))
@@ -2758,7 +3071,8 @@ class JiraWorklogGUI(tk.Tk):
     def _show_info_text_popup(self, title, msg):
         win = tk.Toplevel(self)
         win.title(title)
-        win.geometry("400x350")
+        width, height = _scaled_dialog_size(win, 400, 350)
+        win.geometry(f"{width}x{height}")
         win.configure(bg=APP_BG)
         text = tk.Text(win, wrap="word", height=14, width=46, font="AppDefault",
                        relief="flat", highlightthickness=1,
