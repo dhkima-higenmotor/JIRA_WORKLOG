@@ -1,14 +1,19 @@
-"""Hermes agent 에서 호출하는 Atlassian CLI.
+"""JIRA_WORKLOG 통합 CLI.
 
-``atlassian_client.py`` 를 감싸는 얇은 명령행 계층이다. 읽기 명령은 즉시
+``atlassian_client.py`` 를 감싸는 명령행 계층이다. 읽기 명령은 즉시
 실행되고, 쓰기 명령은 ``--apply`` 를 주기 전까지 dry-run 으로 payload 만
-출력한다.
+출력한다. GUI(``main.py`` / ``weekly/weekly.py``)의 동작도 ``jira daily``,
+``jira weekly-draft``, ``jira add-work-item``, ``conf export``, ``auth``,
+``config`` 로 수행할 수 있다.
 
 예시::
 
     py atlassian_cli.py health
     py atlassian_cli.py jira search --jql "assignee = currentUser() order by updated DESC"
     py atlassian_cli.py jira issue A01NH-33
+    py atlassian_cli.py jira daily --date 2026-12-04 --user me
+    py atlassian_cli.py jira weekly-draft --date 2026-12-04 --user me
+    py atlassian_cli.py conf export --space mech --all --format md
     py atlassian_cli.py conf search --cql "type=page order by lastmodified desc" --limit 5
     py atlassian_cli.py jira add-worklog A01NH-33 --time 2h --comment "설계 검토"     # dry-run
     py atlassian_cli.py jira add-worklog A01NH-33 --time 2h --comment "설계 검토" --apply
@@ -16,10 +21,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Sequence
 
 from atlassian_client import (
     DEFAULT_SITE,
@@ -27,52 +31,14 @@ from atlassian_client import (
     AtlassianError,
     adf_to_text,
 )
+from cli_common import out_json, out_rows, print_result
+from cli_common import truncate as _truncate
+from worklog_cli import register_commands
+import worklog_core as core
 
 # ──────────────────────────────────────────────────────────────────────
-# 출력 헬퍼
+# 출력 헬퍼는 cli_common.py 로 분리했다 (Worklog CLI와 공용).
 # ──────────────────────────────────────────────────────────────────────
-
-
-def out_json(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
-
-
-def _truncate(text: Any, width: int) -> str:
-    s = "" if text is None else str(text)
-    return s if len(s) <= width else s[: width - 1] + "…"
-
-
-def out_rows(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
-    """고정폭 표로 출력한다 (한글 표시폭은 단순 근사)."""
-
-    def w(s: Any) -> int:
-        return sum(2 if ord(c) > 0x2E80 else 1 for c in str(s))
-
-    widths = [w(h) for h in headers]
-    for row in rows:
-        for i, cell in enumerate(row):
-            if i < len(widths):
-                widths[i] = max(widths[i], w(cell))
-
-    def pad(s: Any, width: int) -> str:
-        return str(s) + " " * max(0, width - w(s))
-
-    print("  ".join(pad(h, widths[i]) for i, h in enumerate(headers)))
-    print("  ".join("-" * widths[i] for i in range(len(headers))))
-    for row in rows:
-        print("  ".join(pad(c, widths[i]) for i, c in enumerate(row)))
-
-
-def print_result(result: dict, *, as_json: bool) -> None:
-    if as_json:
-        out_json(result)
-        return
-    if result.get("dry_run"):
-        print("[DRY-RUN] 실제 변경 없음 — 실행하려면 --apply 를 추가하세요.")
-        print(f"{result.get('method')} {result.get('url')}")
-        out_json(result.get("payload"))
-        return
-    out_json(result)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -230,7 +196,7 @@ def cmd_jira_add_worklog(cli: AtlassianClient, args: argparse.Namespace) -> int:
         args.key,
         args.time,
         comment=args.comment,
-        started=args.started,
+        started=core.normalize_started(args.started) if args.started else None,
         dry_run=not args.apply,
     )
     print_result(result, as_json=args.json)
@@ -238,12 +204,16 @@ def cmd_jira_add_worklog(cli: AtlassianClient, args: argparse.Namespace) -> int:
 
 
 def cmd_jira_update_worklog(cli: AtlassianClient, args: argparse.Namespace) -> int:
+    if args.time is None and args.comment is None and args.started is None:
+        raise ValueError(
+            "수정할 값이 없습니다. --time / --comment / --started 중 하나 이상을 지정하세요."
+        )
     result = cli.jira_update_worklog(
         args.key,
         args.worklog_id,
         time_spent=args.time,
         comment=args.comment,
-        started=args.started,
+        started=core.normalize_started(args.started) if args.started else None,
         dry_run=not args.apply,
     )
     print_result(result, as_json=args.json)
@@ -583,7 +553,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("key")
     sp.add_argument("--time", required=True, help='예: "1h", "90m", "1d 2h"')
     sp.add_argument("--comment", default=None)
-    sp.add_argument("--started", default=None, help="ISO8601 예: 2026-11-19T09:00:00.000+0900")
+    sp.add_argument(
+        "--started",
+        default=None,
+        help="ISO8601 또는 'YYYY-MM-DD HH:MM' / 'YYYY-MM-DD(금) 09:00' / now",
+    )
     sp.add_argument("--apply", action="store_true")
     sp.set_defaults(func=cmd_jira_add_worklog)
 
@@ -592,7 +566,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--worklog-id", dest="worklog_id", required=True)
     sp.add_argument("--time", default=None)
     sp.add_argument("--comment", default=None)
-    sp.add_argument("--started", default=None)
+    sp.add_argument(
+        "--started",
+        default=None,
+        help="ISO8601 또는 'YYYY-MM-DD HH:MM' / 'YYYY-MM-DD(금) 09:00' / now",
+    )
     sp.add_argument("--apply", action="store_true")
     sp.set_defaults(func=cmd_jira_update_worklog)
 
@@ -715,27 +693,50 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dest", required=True)
     sp.set_defaults(func=cmd_conf_download)
 
+    # GUI 전용 동작(일일 조회/주간초안/인증/Weekly 내보내기) 확장
+    register_commands(sub, j, c)
+
     return p
 
 
+def _configure_stdio() -> None:
+    """Windows 콘솔에서도 한글 표/JSON 이 깨지지 않도록 UTF-8 로 출력한다."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    try:
-        cli = AtlassianClient(site=args.site)
-    except AtlassianError as exc:
-        print(f"[설정 오류] {exc}", file=sys.stderr)
-        return 2
 
     if not hasattr(args, "func"):
         parser.print_help()
         return 2
 
+    # auth/config 처럼 자격증명 없이도 동작해야 하는 명령은 클라이언트를
+    # 만들지 않는다. (최초 인증 설정이 바로 실패하지 않도록)
+    cli: AtlassianClient | None = None
+    if getattr(args, "needs_client", True):
+        try:
+            cli = AtlassianClient(site=args.site)
+        except AtlassianError as exc:
+            print(f"[설정 오류] {exc}", file=sys.stderr)
+            return 2
+
     try:
         return int(args.func(cli, args) or 0)
     except AtlassianError as exc:
         print(f"[API 오류] {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"[입력 오류] {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"[파일 오류] {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
