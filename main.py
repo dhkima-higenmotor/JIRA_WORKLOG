@@ -3,19 +3,26 @@ import calendar
 import json
 import math
 import re
-import os
 
 import requests
 from requests.auth import HTTPBasicAuth
 import pandas as pd
-from openpyxl.utils import get_column_letter
-from datetime import datetime, date, timedelta
+from datetime import datetime, date
 from pathlib import Path
 import sys
 import subprocess
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, font as tkfont
+
+from worklog_core import (
+    build_weekly_draft_rows,
+    extract_comment_text,
+    format_started_kor,
+    open_path,
+    week_bounds,
+    write_weekly_excel,
+)
 
 # ---------------------------------------------------------------------------
 # Flat modern ttk theme + 시스템 폰트 통일
@@ -609,37 +616,6 @@ def iter_issue_worklogs(sess: requests.Session, issue_key: str, page_size=100):
         if start_at >= total:
             break
 
-def extract_comment_text(adf) -> str:
-    try:
-        if isinstance(adf, str):
-            return adf.strip()
-        texts = []
-        def walk(node):
-            if isinstance(node, dict):
-                ntype = node.get("type")
-                if ntype == "text" and "text" in node:
-                    texts.append(node["text"])
-                elif ntype == "emoji":
-                    short = (node.get("attrs") or {}).get("shortName")
-                    if short:
-                        texts.append(short)
-                elif ntype == "mention":
-                    m = node.get("attrs") or {}
-                    label = m.get("text") or m.get("displayName") or m.get("id")
-                    if label:
-                        texts.append(str(label))
-                for key in ("content", "children"):
-                    if key in node and isinstance(node[key], list):
-                        for child in node[key]:
-                            walk(child)
-            elif isinstance(node, list):
-                for child in node:
-                    walk(child)
-        walk(adf)
-        return " ".join(texts).strip()
-    except Exception:
-        return ""
-
 def to_adf_comment(text: str) -> dict:
     return {
         "type": "doc",
@@ -653,15 +629,6 @@ def to_adf_comment(text: str) -> dict:
             }
         ]
     }
-
-def format_started_kor(started_str: str) -> str:
-    try:
-        dt = datetime.strptime(started_str, "%Y-%m-%dT%H:%M:%S.%f%z")
-        weekdays = ["월", "화", "수", "목", "금", "토", "일"]
-        w = weekdays[dt.weekday()]
-        return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}({w}) {dt.hour:02d}:{dt.minute:02d}"
-    except Exception:
-        return started_str
 
 def update_worklog_remote(issue_key, worklog_id, time_spent, comment, started,
                          api_token=None, user_email=None):
@@ -2549,72 +2516,27 @@ class JiraWorklogGUI(tk.Tk):
     def _run_weekly_draft_worker(self, date_str: str, target_account_id: str):
         try:
             ref_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-            start_week1 = ref_date - timedelta(days=ref_date.weekday())
-            end_week1 = start_week1 + timedelta(days=6)
-            start_week2 = start_week1 + timedelta(days=7)
-            end_week2 = start_week2 + timedelta(days=6)
+            bounds = week_bounds(ref_date)
 
             api_token = read_text("jira_api_token.txt")
             auth_email = self._auth_email or read_text("jira_api_email.txt")
             sess = get_session(auth_email, api_token)
 
-            jql = f"worklogAuthor = '{target_account_id}' AND worklogDate >= '{start_week1.isoformat()}' AND worklogDate <= '{end_week2.isoformat()}'"
+            jql = (
+                f"worklogAuthor = '{target_account_id}' "
+                f"AND worklogDate >= '{bounds['start_week1'].isoformat()}' "
+                f"AND worklogDate <= '{bounds['end_week2'].isoformat()}'"
+            )
             issue_keys = enhanced_search_issue_keys(sess, jql=jql, fields=["key"], page_size=100)
+            pairs = (
+                (key, wl)
+                for key in issue_keys
+                for wl in iter_issue_worklogs(sess, key, page_size=100)
+            )
+            rows = build_weekly_draft_rows(pairs, target_account_id, ref_date)
 
-            rows = []
-            for key in issue_keys:
-                for wl in iter_issue_worklogs(sess, key, page_size=100):
-                    wl_author = wl.get("author", {}) or {}
-                    wl_account = wl_author.get("accountId", "")
-                    if wl_account != target_account_id:
-                        continue
-                    started_raw = wl.get("started", "")
-                    if not started_raw:
-                        continue
-
-                    dt = datetime.strptime(started_raw, "%Y-%m-%dT%H:%M:%S.%f%z")
-                    wl_date = dt.date()
-                    if not (start_week1 <= wl_date <= end_week2):
-                        continue
-
-                    week_label = "금주" if start_week1 <= wl_date <= end_week1 else "다음주"
-                    suffix = " 완료" if week_label == "금주" else " 목표"
-                    date_mmdd = dt.strftime("%m/%d") + suffix
-
-                    rows.append({
-                        "주차": week_label,
-                        "업무내용": extract_comment_text(wl.get("comment")),
-                        "작업날짜": date_mmdd,
-                        "작성자": wl_author.get("displayName", ""),
-                        "date_sort": dt,
-                    })
-
-            rows.sort(key=lambda x: str(x["업무내용"]))
-
-            cols_output = ["주차", "업무내용", "작업날짜", "작성자"]
-            if rows:
-                df = pd.DataFrame(rows)[cols_output]
-            else:
-                df = pd.DataFrame(columns=cols_output)
-
-            output_dir = Path("output")
-            output_dir.mkdir(parents=True, exist_ok=True)
-            output_file = output_dir / f"{date_str}.xlsx"
-
-            with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False)
-                ws = writer.sheets["Sheet1"]
-                for col in ws.columns:
-                    max_len = 0
-                    col_letter = get_column_letter(col[0].column)
-                    for cell in col:
-                        if cell.value is not None:
-                            lines = str(cell.value).split("\n")
-                            for line in lines:
-                                line_len = sum(2 if ord(c) > 127 else 1 for c in line)
-                                if line_len > max_len:
-                                    max_len = line_len
-                    ws.column_dimensions[col_letter].width = max(max_len + 4, 10)
+            output_file = Path("output") / f"{date_str}.xlsx"
+            write_weekly_excel(rows, output_file)
 
             self.after(0, self._on_weekly_draft_success, str(output_file))
         except Exception as e:
@@ -2623,12 +2545,7 @@ class JiraWorklogGUI(tk.Tk):
     def _on_weekly_draft_success(self, output_filepath: str):
         self._lock_ui(False)
         try:
-            if sys.platform == "win32":
-                os.startfile(output_filepath)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", output_filepath])
-            else:
-                subprocess.Popen(["xdg-open", output_filepath])
+            open_path(output_filepath)
         except Exception as e:
             messagebox.showwarning("완료 (열기 실패)", f"엑셀 파일이 생성되었으나 열지 못했습니다:\n{e}\n\n파일 경로: {output_filepath}")
 
