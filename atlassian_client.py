@@ -915,7 +915,8 @@ class AtlassianClient:
 
         payload: dict[str, Any] = {
             "id": str(page_id),
-            "type": "page",
+            # blogpost는 type이 다르면 HTTP 400 -> 기존 content의 type을 그대로 사용
+            "type": (current.get("type") or "page"),
             "title": title,
             "version": {"number": next_version},
             "body": {"storage": {"value": body_html, "representation": "storage"}},
