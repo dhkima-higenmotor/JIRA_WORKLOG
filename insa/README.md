@@ -83,13 +83,13 @@ uv pip install --python .venv\Scripts\python.exe pyodbc
 | 조회/승인 SP 이름·파라미터 목록 | 확정 | PBD(`lgoins50.pbd`) 역분석 |
 | 조회 결과 컬럼 | 확정 | PBD datawindow 컬럼 정의에서 확인 |
 | 행 단위 승인 루프(연월일·사번·플래그) | 확정 | 승인 루프 변수 분석 |
-| 날짜 형식 `YYYY/MM/DD` | 유력 | 화면 기준일자 mask `####/##/##` |
-| `@PAYDEPCD` (기구1팀 코드) | **자동발견** | 최초 로그인 시 `GISINSE0..hana_jigu`(team_no_desc→human_depart_code)·`insto01`(ORDEPNM→ORDEPCD)에서 부서명(기구1팀)으로 후보 자동 추출 — 진단 JSON `dept_code_discovery` 확인 후 `config.json`의 `dept_code`에 입력 |
-| `@gbn` 의미 | **대기** | SP 원문(OBJECT_DEFINITION/syscomments) 확인 후 확정. 현재 빈 값 |
-| 승인 플래그 리터럴 (`Y/A` 조합) | **추정** | DRY-RUN + 최초 1건 LIVE로 앱과 대조해 확정 |
+| 날짜 형식 | **확정** | `YYYYMMDD` — SP 파라미터 `@FROMYMD/@TOYMD`가 `char(8)` (실측: 10자 전송 시 조용히 잘림 → 0행) |
+| `@PAYDEPCD` (기구1팀 코드) | **확정** | `48586` — `INSTE01.SWDEPCD`·`insto01.ORDEPCD` 일치 |
+| `@gbn` 의미 | **확정** | SP 원문 `if @gbn='1'`: `'1'`=1차 승인(DAT1STAPP), 그 외=2차 승인(DAT2NDAPP, 조건 DAT1STAPP='Y') |
+| 승인 플래그 값 | **확정** | 1차 `@ATD1STAPP='Y'`, 2차 `@ATD2NDAPP='Y'` (연쇄 자동) |
 
-미확정 항목은 전부 `config.json`에서 덮어쓸 수 있으며, 코드 수정 없이
-값만 교체한다. 확정은 `diag_*.json`(SP 원문 덤프)을 읽으면 된다.
+모든 파라미터는 SP 원문과 실측 조회로 확정했다. 값은 `config.json`에서 조정할
+수 있고, SP 원문 덤프는 진단 JSON(`diag_*.json`)에 남아 있다.
 
 ## 파일
 
@@ -106,8 +106,12 @@ uv pip install --python .venv\Scripts\python.exe pyodbc
 
 - **연결 실패(18456)**: 비밀번호 만료/변경. 저장된 자격증명은 자동 삭제되며
   재입력 대화상자가 뜬다.
-- **조회 0행**: `@PAYDEPCD` 코드 미확정 상태일 수 있다. 설정에서 부서코드
-  입력, 또는 진단 JSON 확인 후 Hermes에게 확정 요청.
+- **조회 0행**: `config.json`의 `dept_code`·`date_fmt` 확인 — 날짜는 `YYYYMMDD`
+  8자리여야 한다(`char(8)` 파라미터에 10자 전송 시 조용히 잘림). 조회 SP는 최종
+  SELECT 앞에 수백 개의 빈 결과집합 슬롯을 남기므로 `nextset()` 전체 순회가 필수다.
+- **레거시 서버 SQL 제약**: 이 서버(SQL 2000)에서 `SELECT TOP n`은 구문오류(170) →
+  `SET ROWCOUNT n`(사용 후 반드시 0으로 리셋 — 세션 스코프). SP 원문은
+  `db..sysobjects`+`db..syscomments`(이중 점 필수).
 - **드라이버 오류**: 레거시 `SQL Server` ODBC 드라이버 필수
   (`pyodbc.drivers()`에 `SQL Server`가 보여야 함). 신형 드라이버로 바꾸지 말 것.
 - **한글 깨짐**: 콘솔 출력은 UTF-8 재구성됨. CSV는 `utf-8-sig`(엑셀 호환).

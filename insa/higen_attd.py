@@ -86,10 +86,9 @@ DEFAULT_CONFIG = {
     "server": "10.124.1.13",
     "db": "GISINSE0",            # 접속 DB — 앱 원문 SQLCA.Database="GISINSE0"
     "dept_name": "기구1팀",
-    "dept_code": "",            # @PAYDEPCD — [진단 내보내기]로 확정 후 입력
-    "paydivcd": "",             # @PAYDIVCD — 빈 값으로 시작, 진단 후 확정
-    "date_fmt": "YYYY/MM/DD",   # 화면 기준일자 mask(####/##/##) 근거
-    "gbn_default": "",          # save의 @gbn — 진단으로 확정 전까지 빈 값
+    "dept_code": "48586",       # @PAYDEPCD — 기구1팀 (INSTE01.SWDEPCD / insto01.ORDEPCD로 확정)
+    "paydivcd": "",
+    "date_fmt": "YYYYMMDD",     # SP 파라미터 char(8) — FROMYMD/TOYMD는 YYYYMMDD (실측 확정)
     "approve_step1_flags": list(STEP1_FLAGS_DEFAULT),
     "approve_step2_flags": list(STEP2_FLAGS_DEFAULT),
     "live_mode": False,
@@ -277,7 +276,10 @@ def build_sel_sql(cfg: dict, ymd_from: str, ymd_to: str,
 
 
 def build_save_sql(cfg: dict, ymd: str, empno: str,
-                   f1: str, f2: str, user_id: str) -> str:
+                   f1: str, f2: str, user_id: str, gbn: str = "") -> str:
+    # @gbn: '1'=1차 승인자(DAT1STAPP 세팅), 그 외=2차 승인자(DAT2NDAPP 세팅,
+    # 조건 DAT1STAPP='Y'). 기존엔 빈 값 전송 → 1·2차 모두 2차 분기를 타
+    # 1차 승인이 전혀 발생하지 않았다. 확정: SP 본문 `if @gbn='1'` 분기.
     return (
         f"EXEC {SP_SAVE} "
         f"@ATDYMD={lit(ymd)}, "
@@ -285,7 +287,7 @@ def build_save_sql(cfg: dict, ymd: str, empno: str,
         f"@ATD1STAPP={lit(f1)}, "
         f"@ATD2NDAPP={lit(f2)}, "
         f"@UserId={lit(user_id)}, "
-        f"@gbn={lit(cfg['gbn_default'])}"
+        f"@gbn={lit(gbn)}"
     )
 
 
@@ -369,17 +371,26 @@ def verify_login(conn, user: str, password: str) -> tuple[bool, str, dict]:
 
 
 def fetch_rows(conn, sql: str, max_rows: int = 0) -> tuple[list, list]:
-    """EXEC 실행. 결과집합이 없는 문(승인 SP 등)은 ([], []) 반환."""
+    """EXEC 실행 후 컬럼을 가진 마지막 결과집합을 반환.
+
+    조회 SP(sp_g020_ap_01_sel)는 본문 while 루프에서 일자별 승인갱신 SP를
+    호출해 마지막 SELECT 앞에 수백 개의 결과집 없는 슬롯을 남긴다(레거시
+    드라이버에서 실측 확인). 따라서 nextset()으로 모든 결과집합을 순회해야
+    마지막 SELECT에 도달한다. 결과집합 없는 문(승인 SP 등)은 ([], []) 반환.
+    """
     cur = conn.cursor()
     cur.execute(sql)
-    if not cur.description:
-        cur.close()
-        return [], []
-    cols = [d[0] for d in cur.description]
-    rows = []
-    for r in cur.fetchall():
-        rows.append(dict(zip(cols, r)))
-        if max_rows and len(rows) >= max_rows:
+    cols: list = []
+    rows: list = []
+    n = 0
+    while n < 5000:                       # 안전 상한 (통상 ~230슬롯)
+        if cur.description:
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            if max_rows:
+                rows = rows[:max_rows]
+        n += 1
+        if not cur.nextset():
             break
     cur.close()
     return cols, rows
@@ -411,7 +422,8 @@ def build_approve_stmts(cfg: dict, rows: list, user_id: str) -> list:
             out.append((f"{name}({emp}) 1차: 이미 승인됨 — 스킵", "", True, emp))
         else:
             out.append((f"{name}({emp}) 1차 승인",
-                        build_save_sql(cfg, ymd, emp, f1v[0], f1v[1], user_id),
+                        build_save_sql(cfg, ymd, emp, f1v[0], f1v[1], user_id,
+                                        gbn="1"),
                         False, emp))
         # 2차: 이미 2차 완료(Y)만 스킵 — 1차 미완료/방금 1차 승인 건은
         #      연쇄로 진행 (1차 실패 시 실행기가 해당 사번의 2차를 스킵)
@@ -419,7 +431,8 @@ def build_approve_stmts(cfg: dict, rows: list, user_id: str) -> list:
             out.append((f"{name}({emp}) 2차: 이미 승인됨 — 스킵", "", True, emp))
         else:
             out.append((f"{name}({emp}) 2차 승인",
-                        build_save_sql(cfg, ymd, emp, f2v[0], f2v[1], user_id),
+                        build_save_sql(cfg, ymd, emp, f2v[0], f2v[1], user_id,
+                                        gbn="2"),
                         False, emp))
     return out
 
@@ -494,47 +507,54 @@ def collect_diag(conn, cfg: dict, user: str) -> dict:
         out["errors"].append(f"@@VERSION: {e}")
 
     for sp_full in (SP_SEL, SP_SAVE, SP_MAIL):
-        sp_name = sp_full.split("..")[1]
+        db, sp_name = sp_full.split("..")
         text, err = None, []
-        attempts = (
-            ("object_id_dbo", f"SELECT OBJECT_DEFINITION(OBJECT_ID(?))",
-             (f"{SCHEMA}.dbo.{sp_name}",)),
-            ("object_id_bare", f"SELECT OBJECT_DEFINITION(OBJECT_ID(?))",
-             (sp_name,)),
-            ("syscomments",
-             f"SELECT text FROM {SCHEMA}.syscomments "
-             f"WHERE id=(SELECT id FROM {SCHEMA}.sysobjects WHERE name=?) "
-             f"ORDER BY colorder",
-             (sp_name,)),
-        )
-        for label, q, args in attempts:
-            try:
-                cur.execute(q, *args)
-                got = cur.fetchall()
-                cand = "".join(str(g[0]) for g in got if g[0]) if got else ""
-                if cand:
-                    text = cand
-                    break
-            except Exception as e2:
-                err.append(f"{label}: {str(e2).splitlines()[0]}")
+        # SQL Server 2000: OBJECT_DEFINITION 없음 + 단일치 DBQUAL 지정자 오류(208) →
+        # 검증된 레시피: db..sysobjects(id) → db..syscomments(ctext) 청크결합 + utf-16-le 디코드
+        try:
+            cur.execute(f"SELECT id FROM {db}..sysobjects WHERE name='{sp_name}'")
+            rows = cur.fetchall()
+            if rows:
+                oid = rows[0][0]
+                cur.execute(f"SELECT ctext FROM {db}..syscomments WHERE id={oid}")
+                crows = cur.fetchall()
+                vals = [r[0] for r in crows]
+                if vals and all(isinstance(v, (bytes, bytearray)) or v is None
+                                for v in vals):
+                    buf = b"".join(bytes(v) for v in vals if v is not None)
+                    text = buf.decode("utf-16-le", errors="replace")
+                else:
+                    text = "".join("" if v is None else str(v) for v in vals)
+                text = text.replace("\x00", "")
+                i = text.upper().find("CREATE PROCEDURE")
+                if i < 0:
+                    i = text.upper().find("CREATE PROC")
+                if i >= 0:
+                    text = text[i:]
+        except Exception as e:
+            err.append(f"syscomments: {str(e).splitlines()[0]}")
         if text:
             out["sp_definitions"][sp_name] = text
         else:
             out["sp_definitions"][sp_name] = None
-            out["sp_errors"][sp_name] = err
+            out["sp_errors"][sp_name] = err or ["not found"]
 
     for schema_, t in DIAG_TABLES:
         info = {"schema": schema_, "columns": [], "sample": None, "error": None}
         try:
-            cur.execute(f"SELECT TOP 0 * FROM {schema_}..{t}")
+            cur.execute(f"SELECT * FROM {schema_}..{t} WHERE 1=0")  # TOP은 이 레거시 서버에서 파손 → 컬럼만 WHERE 1=0
             info["columns"] = [d[0] for d in cur.description]
             name_like = [c for c in info["columns"]
                          if any(k in c.upper()
                                 for k in ("DEPNM", "TEAM_NO_DESC", "ORDEPNM"))]
             if name_like or t == "G_LEVEL":
-                cur.execute(f"SELECT TOP 100 * FROM {schema_}..{t}")
-                cols = [d[0] for d in cur.description]
-                info["sample"] = [dict(zip(cols, r)) for r in cur.fetchall()]
+                cur.execute("SET ROWCOUNT 100")   # TOP 파손 → ROWCOUNT로 샘플링
+                try:
+                    cur.execute(f"SELECT * FROM {schema_}..{t}")
+                    cols = [d[0] for d in cur.description]
+                    info["sample"] = [dict(zip(cols, r)) for r in cur.fetchall()]
+                finally:
+                    cur.execute("SET ROWCOUNT 0")
         except Exception as e:
             info["error"] = str(e).splitlines()[0]
         out["tables"][f"{schema_}..{t}"] = info
@@ -544,11 +564,7 @@ def collect_diag(conn, cfg: dict, user: str) -> dict:
         ym = datetime.now().strftime("%Y/%m")
         f, t = month_range(ym, cfg["date_fmt"])
         sql = build_sel_sql(cfg, f, t, "", "")
-        cur2 = conn.cursor()
-        cur2.execute(sql)
-        cols = [d[0] for d in cur2.description]
-        all_rows = [dict(zip(cols, r)) for r in cur2.fetchall()[:2000]]
-        cur2.close()
+        cols, all_rows = fetch_rows(conn, sql, max_rows=2000)  # 결과집합 순회로 마지막 SELECT 접근
         out["sel_sample"] = {
             "sql": sql,
             "total_rows": len(all_rows),
@@ -566,10 +582,10 @@ def collect_diag(conn, cfg: dict, user: str) -> dict:
     for schema_, tbl, name_keys, code_keys in [
         ("GISINSE0", "hana_jigu", ("TEAM_NO_DESC",),
          ("HUMAN_DEPART_CODE", "TEAM_NO")),
-        ("GISINSE0", "insto01", ("ORDEPNM",), ("ORDEPCD",)),
+        ("GISINSE0", "insto01", ("ORKORDEPNM", "ORDEPNM"), ("ORDEPCD",)),
     ]:
         try:
-            cur.execute(f"SELECT TOP 1000 * FROM {schema_}..{tbl}")
+            cur.execute(f"SELECT * FROM {schema_}..{tbl}")   # 마스터 테이블은 전량 Fetch 가능(TOP 파손)
             cols = [d[0] for d in cur.description]
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
             disc["tables"][tbl] = {"columns": cols, "rowcount": len(rows)}
@@ -1010,7 +1026,7 @@ def main_gui() -> None:
             fields = {}
             labels = [("dept_name", "부서명"), ("dept_code", "부서코드(@PAYDEPCD)"),
                       ("paydivcd", "급여구분(@PAYDIVCD)"),
-                      ("date_fmt", "날짜형식"), ("gbn_default", "@gbn 기본값")]
+                      ("date_fmt", "날짜형식(YYYYMMDD)")]
             for i, (k, lab) in enumerate(labels):
                 ttk.Label(frm, text=lab).grid(row=i, column=0, sticky="e",
                                               pady=2)
