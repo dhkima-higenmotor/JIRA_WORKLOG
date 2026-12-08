@@ -661,6 +661,7 @@ def main_gui() -> None:
 
     cfg = load_config()
     root = tk.Tk()
+    root.withdraw()   # 로그인 중 빈 루트 창 노출 방지
 
     style = ttk.Style()
     try:
@@ -971,7 +972,6 @@ def main_gui() -> None:
     saved_user, saved_pw = cred_read()
     if saved_user and saved_pw:
         try:
-            root.withdraw()
             conn = connect(cfg, saved_user, saved_pw)
             conn.close()
             App(root, saved_user, saved_pw, save_cred=False)
@@ -979,7 +979,6 @@ def main_gui() -> None:
             root.mainloop()
             return
         except Exception:
-            root.deiconify()
             try:
                 cred_delete()   # 만료된 저장 자격증명 제거
             except Exception:
@@ -989,6 +988,7 @@ def main_gui() -> None:
         root.destroy()
         return
     App(root, r[0], r[1], save_cred=r[2])
+    root.deiconify()
     root.mainloop()
 
 
