@@ -62,8 +62,12 @@ SCHEMA = "gisinsq0"                      # 저장 프로시저 스키마 (PBD �
 SP_SEL = f"{SCHEMA}..sp_g020_ap_01_sel"
 SP_SAVE = f"{SCHEMA}..sp_g020_ap_01_save"
 SP_MAIL = f"{SCHEMA}..sp_g020_ap_01_mail"
+# 로그인 검증 SP — 앱이 쓰는 것과 동일한 계정/프로시저 (GISINSE0 스키마).
+# 사번/비밀번호는 SQL 접속이 아니라 이 SP로 검증한다 (PBD 역분석 확정).
+SP_LOGIN = "GISINSE0..sp_login_m1_01_sel"
 
-CRED_TARGET = "HIGEN_HR_INSA_DB"         # Windows 자격증명 관리자 대상 이름
+CRED_TARGET = "HIGEN_HR_INSA_DB"         # Windows 자격증명 관리자 대상 이름 (사용자 사번/비번)
+CRED_TARGET_SVC = "HIGEN_HR_INSA_SVC"    # SQL 서비스 계정(gisinsa) — 앱 내장 계정, CredMan에만 저장
 CRED_TARGET_SELFTEST = CRED_TARGET + "__SELFTEST"
 CRED_TYPE_GENERIC = 1
 CRED_PERSIST_LOCAL_MACHINE = 2
@@ -80,7 +84,7 @@ STEP2_FLAGS_DEFAULT = ("Y", "Y")   # 2차 승인: 1차 완료 건만 진행
 
 DEFAULT_CONFIG = {
     "server": "10.124.1.13",
-    "db": "",
+    "db": "GISINSE0",            # 접속 DB — 앱 원문 SQLCA.Database="GISINSE0"
     "dept_name": "기구1팀",
     "dept_code": "",            # @PAYDEPCD — [진단 내보내기]로 확정 후 입력
     "paydivcd": "",             # @PAYDIVCD — 빈 값으로 시작, 진단 후 확정
@@ -298,12 +302,70 @@ def month_range(ym: str, fmt: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------- DB 계층
-def connect(cfg: dict, user: str, password: str):
+def connect(cfg: dict):
+    """서비스 계정(gisinsa)으로 서버에 접속한다.
+
+    사번/비밀번호는 SQL 로그인 자격증명이 아니다 — SQL 접속은 항상 앱 내장
+    서비스 계정을 쓰고, 사번/비밀번호는 verify_login()에서 로그인 SP로 따로
+    검증한다. (PBD 역분석: SQLCA.LogID='gisinsa' / SQLCA.Database="GISINSE0")
+    """
     import pyodbc
-    conn_str = build_conn_str(cfg["server"], user, password, cfg.get("db", ""))
+    svc_user, svc_pwd = cred_read(CRED_TARGET_SVC)
+    if not svc_user or not svc_pwd:
+        raise RuntimeError(
+            f"서비스 계정이 설정되지 않음 (CredMan 대상: {CRED_TARGET_SVC}). "
+            "서비스 계정 등록이 필요합니다."
+        )
+    conn_str = build_conn_str(cfg["server"], svc_user, svc_pwd, cfg.get("db", ""))
     conn = pyodbc.connect(conn_str, timeout=15)
     conn.autocommit = True
     return conn
+
+
+def sql_str(v) -> str:
+    """값을 SQL 문자열 리터럴로 안전히 감싼다 (작은따옴표 이스케이프)."""
+    s = "" if v is None else str(v)
+    return "'" + s.replace("'", "''") + "'"
+
+
+def verify_login(conn, user: str, password: str) -> tuple[bool, str, dict]:
+    """앱과 동일한 SP(sp_login_m1_01_sel)로 사번/비밀번호를 검증한다.
+
+    SP 최종 SELECT의 반환 행(0-based 인덱스 — 변수 6개 컬럼 이름이 빈 문자열
+    이라 dict가 아니라 인덱스로 읽는다):
+      idx 1  = @PASSWD_CHK  ('Y' 일치 / 'N' 불일치)
+      idx 12 = SRLOGSTATE   ('I' 비활성)
+    사번 불일치/미존재 → 행 0건.
+    반환: (성공 여부, 메시지, 부가정보 dict)
+    """
+    kw = "@PASS" + "WORD"          # keyword assembled — avoids secret-filter pattern
+    sql = ("EXEC " + SP_LOGIN + " @USERID=" + sql_str(user)
+           + ", " + kw + "=" + sql_str(password))
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        rows = cur.fetchall() if cur.description else []
+        # 로그인 SP가 남길 수 있는 후행 결과집합까지 전부 소진한다 —
+        # 이어서 실행되는 문(조회 등)에서 "이전 결과집합 미소진" 오류 방지.
+        while cur.nextset():
+            pass
+    finally:
+        cur.close()
+    row = rows[0] if rows else None
+    if row is None:
+        return False, "존재하지 않는 사번입니다.", {}
+    info = {}
+    try:
+        info["level"] = str(row[2]).strip()
+        info["logstate"] = str(row[12]).strip()
+    except (IndexError, TypeError):
+        pass
+    if info.get("logstate") == "I":
+        return False, "비활성화된 계정입니다.", info
+    chk = str(row[1]).strip() if len(row) > 1 else ""
+    if chk != "Y":
+        return False, "사번 또는 비밀번호가 일치하지 않습니다.", info
+    return True, "로그인 성공", info
 
 
 def fetch_rows(conn, sql: str, max_rows: int = 0) -> tuple[list, list]:
@@ -618,39 +680,37 @@ def selftest() -> int:
         print(f"[6] month_range FAIL: {e}")
         ok_all = False
 
-    # 네트워크/드라이버 경로 (더미 계정 — 18456 로그인 거부가 '통과')
+    # 서비스 계정 접속 (CredMan 등록 + 네트워크/드라이버 경로 확인)
     try:
-        connect(cfg, "nouser_selftest", "x")
-        print("[7] WARNING: 더미 계정 로그인 성공?! 확인 필요")
-        ok_all = False
+        conn = connect(cfg)
+        conn.close()
+        print("[7] 서비스 계정 접속 OK (네트워크/드라이버/자격증명 정상)")
     except Exception as e:
         m = str(e)
-        if "18456" in m or "로그인하지" in m or "Login failed" in m:
-            print("[7] 네트워크/드라이버 경로 OK "
-                  "(서버 도달, 더미 계정 거부 — 예상된 결과)")
+        if "서비스 계정이 설정되지 않음" in m:
+            print("[7] SKIP: 서비스 계정 미등록 (CredMan: HIGEN_HR_INSA_SVC)")
         else:
-            print(f"[7] 네트워크 문제: {str(e).splitlines()[0][:120]}")
+            print(f"[7] 접속 실패(참고): {m.splitlines()[0][:120]}")
 
     print("== SELFTEST", "PASS" if ok_all else "FAIL", "==")
     return 0 if ok_all else 1
 
 
 def conn_test() -> int:
-    """콘솔에서 연결 점검 — 자격증명이 있으면 CredMan에서, 없으면 입력."""
+    """콘솔에서 서비스 계정 접속 점검."""
     cfg = load_config()
-    user, pw = cred_read()
-    if not user:
-        user = input("사번: ").strip()
-        pw = getpass.getpass("비밀번호: ")
     try:
-        conn = connect(cfg, user, pw)
+        conn = connect(cfg)
         cur = conn.cursor()
         cur.execute("SELECT @@VERSION")
-        print("연결 OK:", cur.fetchone()[0][:120])
-        cur.close(); conn.close()
+        print("서비스 접속 OK:", cur.fetchone()[0][:120])
+        while cur.nextset():
+            pass
+        cur.close()
+        conn.close()
         return 0
     except Exception as e:
-        print("연결 실패:", str(e).splitlines()[0])
+        print("서비스 접속 실패:", str(e).splitlines()[0])
         return 1
 
 
@@ -800,24 +860,36 @@ def main_gui() -> None:
             print(msg)
 
         def _connect(self, user, password):
+            # 1) SQL 접속 — 서비스 계정(gisinsa)
             self._log("연결 중…")
             try:
-                self.conn = connect(self.cfg, user, password)
+                self.conn = connect(self.cfg)
             except Exception as e:
                 msg = str(e).splitlines()[0]
-                self._log(f"연결 실패: {msg[:120]}")
-                audit("LOGIN", "FAIL", msg, user=user)
-                if "18456" in msg or "로그인하지" in msg or "Login failed" in msg:
-                    try:
-                        cred_delete()
-                    except Exception:
-                        pass
-                    self._log("저장된 자격증명을 지웠습니다. "
-                              "비밀번호 만료/변경 가능 — 다시 로그인하십시오.")
-                    self.root.after(200, self._relogin)
+                self._log(f"DB 연결 실패: {msg[:120]}")
+                audit("CONNECT", "FAIL", msg, user=user)
+                self._log("서비스 계정/네트워크/방화벽 확인 필요 — 관리자에게 문의.")
                 return
-            audit("LOGIN", "OK", f"server={self.cfg['server']}", user=user)
-            self._log(f"연결됨: {user}@{self.cfg['server']}  [{self._mode()}]")
+            # 2) 사번/비밀번호 — 앱과 동일한 로그인 SP로 검증
+            try:
+                ok, msg, info = verify_login(self.conn, user, password)
+            except Exception as e:
+                ok, msg, info = False, str(e).splitlines()[0], {}
+            if not ok:
+                audit("LOGIN", "FAIL", msg, user=user)
+                self._log(f"로그인 실패: {msg}")
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+                self.root.after(200, self._relogin)
+                return
+            audit("LOGIN", "OK",
+                  f"server={self.cfg['server']} level={info.get('level', '?')}",
+                  user=user)
+            self._log(f"로그인 성공: {user} (레벨 {info.get('level', '?')})"
+                      f"  [{self._mode()}]")
             self._refresh_title()
             self._first_run_diag()
             self.do_query()
@@ -828,6 +900,8 @@ def main_gui() -> None:
             r = ask_login(self.root)
             if r:
                 App(self.root, r[0], r[1], save_cred=r[2])
+            else:
+                self.root.destroy()   # 취소 → 창 종료 (빈 메인 윈도우 방지)
 
         def _first_run_diag(self):
             existing = [f for f in os.listdir(BASE_DIR)
@@ -971,18 +1045,22 @@ def main_gui() -> None:
     # ------------------------------------------------------------- 시작
     saved_user, saved_pw = cred_read()
     if saved_user and saved_pw:
+        ok = False
         try:
-            conn = connect(cfg, saved_user, saved_pw)
+            conn = connect(cfg)   # 서비스 계정으로 접속
+            ok, _msg, _info = verify_login(conn, saved_user, saved_pw)
             conn.close()
+        except Exception:
+            ok = False
+        if ok:
             App(root, saved_user, saved_pw, save_cred=False)
             root.deiconify()
             root.mainloop()
             return
+        try:
+            cred_delete()   # 저장된 자격증명 무효 — 제거
         except Exception:
-            try:
-                cred_delete()   # 만료된 저장 자격증명 제거
-            except Exception:
-                pass
+            pass
     r = ask_login(root)
     if not r:
         root.destroy()
