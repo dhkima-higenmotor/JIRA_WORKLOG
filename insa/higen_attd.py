@@ -958,12 +958,42 @@ def build_sel_sql(cfg: dict, ymd_from: str, ymd_to: str,
     )
 
 
+_SAVE_YMD_RE = re.compile(r"@ATDYMD='([^']*)'", re.IGNORECASE)
+_SAVE_EMP_RE = re.compile(r"@ATDEMPNO='([^']*)'", re.IGNORECASE)
+
+
+def _assert_approve_sql_safe(sql: str) -> None:
+    """원클릭 승인 SQL이 sp_g020_ap_01_save만 호출하고 DATATCD1/2를 절대 건드리지 않음을 검증."""
+    s = (sql or "").strip()
+    prefix = f"EXEC {SP_SAVE} "
+    if not s.upper().startswith(prefix.upper()):
+        raise ValueError(f"허용되지 않은 승인 SQL 대상: {s[:80]!r}")
+    if ";" in s:
+        raise ValueError("승인 SQL에 다중 구문(';')은 허용되지 않습니다.")
+    u = s.upper()
+    for forbidden in ("DATATCD1", "DATATCD2", "UPDATE ", "DELETE ", "INSERT "):
+        if forbidden in u:
+            raise ValueError(f"승인 SQL에 금지된 키워드({forbidden.strip()})가 포함됨: {s!r}")
+
+
+def _extract_save_key(sql: str) -> tuple[str, str]:
+    """build_save_sql() 결과에서 (@ATDYMD, @ATDEMPNO) 키를 추출."""
+    m_ymd = _SAVE_YMD_RE.search(sql or "")
+    m_emp = _SAVE_EMP_RE.search(sql or "")
+    return (
+        m_ymd.group(1).strip() if m_ymd else "",
+        m_emp.group(1).strip() if m_emp else "",
+    )
+
+
 def build_save_sql(cfg: dict, ymd: str, empno: str,
                    f1: str, f2: str, user_id: str, gbn: str = "") -> str:
     # @gbn: '1'=1차 승인자(DAT1STAPP 세팅), 그 외=2차 승인자(DAT2NDAPP 세팅,
     # 조건 DAT1STAPP='Y'). 기존엔 빈 값 전송 → 1·2차 모두 2차 분기를 타
     # 1차 승인이 전혀 발생하지 않았다. 확정: SP 본문 `if @gbn='1'` 분기.
-    return (
+    # ※ sp_g020_ap_01_save는 DAT1STAPP/DAT2NDAPP/DATLASTID/DATLASTYMD만 갱신하며
+    #   근태코드1(DATATCD1)은 절대 변경하지 않는다.
+    sql = (
         f"EXEC {SP_SAVE} "
         f"@ATDYMD={lit(ymd)}, "
         f"@ATDEMPNO={lit(empno)}, "
@@ -972,6 +1002,8 @@ def build_save_sql(cfg: dict, ymd: str, empno: str,
         f"@UserId={lit(user_id)}, "
         f"@gbn={lit(gbn)}"
     )
+    _assert_approve_sql_safe(sql)
+    return sql
 
 
 def month_range(ym: str, fmt: str) -> tuple[str, str]:
@@ -1120,11 +1152,34 @@ def build_approve_stmts(cfg: dict, rows: list, user_id: str) -> list:
     return out
 
 
+def fetch_datatcd1(conn, ymd: str, empno: str) -> str | None:
+    """gisinsq0..INSTG01에서 해당 일자·사번의 근태코드1(DATATCD1) 현재값을 읽기 전용 조회."""
+    sql = (
+        f"SELECT DATATCD1 FROM {SCHEMA}..INSTG01 "
+        f"WHERE DATEMPNO={lit(empno)} AND DATYMD={lit(ymd)}"
+    )
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        row = cur.fetchone() if cur.description else None
+        while cur.nextset():
+            pass
+    finally:
+        cur.close()
+    if row is None:
+        return None
+    val = row[0]
+    return "" if val is None else str(val).strip()
+
+
 def execute_approvals(cfg: dict, conn, stmts: list, user_id: str) -> tuple[int, int]:
     """stmts 실행(DRY-RUN이면 EXEC만 로그). (성공, 실패) 반환.
 
     LIVE에서 어떤 문이 실패하면 같은 사번의 후속 문(2차)은 건너뛴다 —
     앱 규칙 '1차 승인 완료 건만 2차 진행'의 실행 측 보장.
+    또한 매 승인 전/후로 gisinsq0..INSTG01.DATATCD1(근태코드1) 값을 대조하여
+    근태코드1이 변경되지 않았음을 검증하고, 예기치 않은 변경이 감지되면
+    즉시 잔여 배치를 중단한다.
     """
     ok = fail = 0
     live = bool(cfg.get("live_mode"))
@@ -1132,6 +1187,7 @@ def execute_approvals(cfg: dict, conn, stmts: list, user_id: str) -> tuple[int, 
     for desc, sql, skip, emp in stmts:
         if skip or not sql:
             continue
+        _assert_approve_sql_safe(sql)
         if live and emp in failed_emps:
             audit("APPROVE", "SKIPPED", f"{desc} (선행 승인 실패)",
                   user=user_id)
@@ -1141,16 +1197,54 @@ def execute_approvals(cfg: dict, conn, stmts: list, user_id: str) -> tuple[int, 
             print(f"[DRY-RUN] {desc}\n          {sql}")
             ok += 1
             continue
+        ymd_k, emp_k = _extract_save_key(sql)
+        before_atcd1 = None
+        if ymd_k and emp_k:
+            try:
+                before_atcd1 = fetch_datatcd1(conn, ymd_k, emp_k)
+            except Exception as e:
+                msg = str(e).splitlines()[0]
+                audit("APPROVE_GUARD", "FAIL",
+                      f"{desc} (승인 전 DATATCD1 조회 실패: {msg})",
+                      sql=sql, user=user_id, err=msg)
+                fail += 1
+                failed_emps.add(emp)
+                print(f"[GUARD FAIL] {desc}: 승인 전 DATATCD1 조회 실패: {msg}")
+                continue
         try:
             fetch_rows(conn, sql, max_rows=1)
-            audit("APPROVE", "OK", desc, sql=sql, user=user_id)
-            ok += 1
         except Exception as e:
             msg = str(e).splitlines()[0]
             audit("APPROVE", "FAIL", desc, sql=sql, err=msg)
             fail += 1
             failed_emps.add(emp)
             print(f"[FAIL] {desc}: {msg}")
+            continue
+        if before_atcd1 is not None and ymd_k and emp_k:
+            try:
+                after_atcd1 = fetch_datatcd1(conn, ymd_k, emp_k)
+            except Exception as e:
+                msg = str(e).splitlines()[0]
+                audit("APPROVE_GUARD", "WARN",
+                      f"{desc} (승인 후 DATATCD1 재확인 실패: {msg})",
+                      sql=sql, user=user_id, err=msg)
+                after_atcd1 = before_atcd1
+            if after_atcd1 != before_atcd1:
+                msg = (
+                    f"근태코드1(DATATCD1) 예기치 않은 변경 감지: "
+                    f"{before_atcd1!r} -> {after_atcd1!r} (배치 즉시 중단)"
+                )
+                audit("APPROVE_GUARD", "FAIL", f"{desc} — {msg}",
+                      sql=sql, user=user_id, err=msg)
+                fail += 1
+                failed_emps.add(emp)
+                print(f"[GUARD FAIL] {desc}: {msg}")
+                break
+            audit("APPROVE", "OK", f"{desc} [DATATCD1={after_atcd1} 유지]",
+                  sql=sql, user=user_id)
+        else:
+            audit("APPROVE", "OK", desc, sql=sql, user=user_id)
+        ok += 1
     return ok, fail
 
 
@@ -1356,14 +1450,70 @@ def selftest() -> int:
         print(f"[4] lit FAIL: {e}")
         ok_all = False
 
-    # 승인 문 조립
+    # 승인 문 조립 및 DATATCD1(근태코드1) 보호 가드 검증
     try:
-        rows = [{"DATYMD": "2026/12/08", "SWEMPNO": "123456",
-                 "SWKORNAME": "홍길동", "ATD1STAPP": "A", "ATD2NDAPP": "A"}]
+        rows = [{"DATYMD": "20261208", "SWEMPNO": "123456",
+                 "SWKORNAME": "홍길동", "DATATCD1": "T",
+                 "ATD1STAPP": "A", "ATD2NDAPP": "A"}]
         st = build_approve_stmts(cfg, rows, "123456")
         assert len(st) == 2 and not st[0][2] and not st[1][2]
         assert all(len(s) == 4 for s in st)
-        print(f"[5] 승인 문 OK: {st[0][0]} / {st[1][0]}")
+        for _d, _sql, _sk, _e in st:
+            assert "DATATCD1" not in _sql.upper()
+            _assert_approve_sql_safe(_sql)
+            assert _extract_save_key(_sql) == ("20261208", "123456")
+        for bad_sql in (
+            "UPDATE gisinsq0..INSTG01 SET DATATCD1='A'",
+            f"EXEC {SP_SAVE} @ATDYMD='20261208'; UPDATE gisinsq0..INSTG01 SET DATATCD1='A'",
+            f"EXEC {SP_SAVE} @DATATCD1='A'",
+        ):
+            try:
+                _assert_approve_sql_safe(bad_sql)
+                raise AssertionError(f"금지 승인 SQL 거부 실패: {bad_sql}")
+            except ValueError:
+                pass
+
+        # 모의 DB 커넥션으로 LIVE 실행 시 DATATCD1 유지 검증 및 변경 감지 중단 확인
+        class _MockCur:
+            def __init__(self, seq):
+                self._seq = seq
+                self.description = None
+                self._row = None
+            def execute(self, sql):
+                if "SELECT DATATCD1" in sql:
+                    self.description = [("DATATCD1",)]
+                    self._row = (self._seq.pop(0),)
+                else:
+                    self.description = None
+                    self._row = None
+            def fetchone(self):
+                return self._row
+            def fetchall(self):
+                return [self._row] if self._row else []
+            def nextset(self):
+                return False
+            def close(self):
+                pass
+
+        class _MockConn:
+            def __init__(self, seq):
+                self._seq = list(seq)
+            def cursor(self):
+                return _MockCur(self._seq)
+
+        live_cfg = dict(cfg, live_mode=True)
+        orig_audit = globals()["audit"]
+        try:
+            globals()["audit"] = lambda *a, **kw: None
+            # 1) DATATCD1 유지 ('T' -> 'T') => 2건 모두 성공
+            ok_m, fail_m = execute_approvals(live_cfg, _MockConn(["T", "T", "T", "T"]), st, "123456")
+            assert (ok_m, fail_m) == (2, 0), (ok_m, fail_m)
+            # 2) 1차 승인 후 DATATCD1 예기치 않은 변경 ('T' -> 'A') => 즉시 실패 및 2차 중단
+            ok_b, fail_b = execute_approvals(live_cfg, _MockConn(["T", "A", "T", "T"]), st, "123456")
+            assert (ok_b, fail_b) == (0, 1), (ok_b, fail_b)
+        finally:
+            globals()["audit"] = orig_audit
+        print(f"[5] 승인 문·DATATCD1 보호 가드 OK: {st[0][0]} / {st[1][0]}")
     except Exception as e:
         print(f"[5] 승인 문 FAIL: {e}")
         ok_all = False
@@ -2569,13 +2719,20 @@ def main_gui() -> None:
             mode = self._mode()
             if not messagebox.askokcancel(
                     "승인 확인",
-                    f"모드: {mode}\n대상 {len(actionable)}건:\n{preview}"
+                    f"모드: {mode}\n대상 {len(actionable)}건:\n{preview}\n\n"
+                    "※ 승인상태(1차/2차)만 반영되며 근태코드1(DATATCD1)은 변경되지 않습니다."
                     + ("\n\n[DRY-RUN] 실행하지 않고 로그만 기록합니다."
                        if mode != "LIVE" else
                        "\n\n[LIVE] 실제 DB에 반영합니다. 계속하십시오")):
                 return
             ok, fail = execute_approvals(self.cfg, self.conn, stmts, self.user)
             self._log(f"승인 완료: 성공 {ok}, 실패 {fail}  [{mode}]")
+            if fail > 0 and mode == "LIVE":
+                messagebox.showwarning(
+                    "승인 주의",
+                    f"승인 처리 중 실패 또는 보호 가드 경고가 {fail}건 발생했습니다.\n"
+                    "audit_log.csv 및 하단 로그를 확인하십시오.",
+                )
             if mode == "LIVE":
                 self.do_query()
 
