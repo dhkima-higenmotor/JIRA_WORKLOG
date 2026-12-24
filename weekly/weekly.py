@@ -7,6 +7,7 @@ main.py와 동일한 인증 방식(jira_api_token.txt / jira_api_email.txt) 사�
 import re
 import subprocess
 import threading
+from html import unescape as _html_unescape
 from pathlib import Path
 
 import requests
@@ -205,7 +206,13 @@ def fetch_blogpost_content(sess: requests.Session, post_id: str) -> str:
 # ─── HTML → Markdown 변환 ─────────────────────────────────────────────────────
 
 def _decode_entities(text: str) -> str:
-    """HTML 엔티티를 디코딩한다."""
+    """HTML 엔티티를 디코딩한다.
+
+    알려진 엔티티는 고정 매핑으로 치환하고(예: ``&nbsp;`` 는 일반 공백),
+    매핑에 없는 명명/숫자 참조(``&middot;``, ``&#183;`` 등)는 표준 라이브러리로
+    디코딩한다. 이 폴백이 없으면 PPTX/Markdown에 ``&middot;`` 가 문자 그대로
+    남는다(2026-12-24 확인: 20261228 보고서 21건, 20261221 16건).
+    """
     entities = {
         "&amp;": "&", "&lt;": "<", "&gt;": ">",
         "&quot;": '"', "&#39;": "'", "&nbsp;": " ",
@@ -213,7 +220,8 @@ def _decode_entities(text: str) -> str:
     }
     for ent, char in entities.items():
         text = text.replace(ent, char)
-    return text
+    pattern = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,10}|#\d{1,7}|#[xX][0-9a-fA-F]{1,6});")
+    return pattern.sub(lambda m: _html_unescape(m.group(0)), text)
 
 
 def _strip_tags(html: str) -> str:
