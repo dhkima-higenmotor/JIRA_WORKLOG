@@ -24,6 +24,19 @@ _ROOT = _HERE.parent
 OUTPUT_DIR = _HERE / "output"
 
 CONFLUENCE_BASE = "https://higen-rnd.atlassian.net/wiki/rest/api/"
+# v1 콘텐츠 엔드포인트가 제거된 사이트(HTTP 410)에서 쓰는 v2 basePath
+CONFLUENCE_V2_BASE = "https://higen-rnd.atlassian.net/wiki/api/v2/"
+
+
+def _is_gone_response(resp) -> bool:
+    """HTTP 410 (deprecated 엔드포인트 제거) 응답인지 판별한다."""
+
+    if getattr(resp, "status_code", None) != 410:
+        return False
+    try:
+        return "GoneException" in resp.text or "deprecated endpoint has been removed" in resp.text
+    except Exception:
+        return True
 
 # ─── 공통 유틸 ────────────────────────────────────────────────────────────────
 
@@ -68,7 +81,7 @@ def fetch_spaces(sess: requests.Session) -> list[dict]:
 
 def fetch_blogposts(sess: requests.Session, space_key: str) -> list[dict]:
     """주어진 Space의 블로그 게시물 목록을 반환한다."""
-    posts = []
+    posts: list[dict] = []
     start = 0
     limit = 50
     while True:
@@ -84,6 +97,8 @@ def fetch_blogposts(sess: requests.Session, space_key: str) -> list[dict]:
             },
             timeout=30,
         )
+        if _is_gone_response(r):
+            return fetch_blogposts_v2(sess, space_key)
         r.raise_for_status()
         data = r.json()
         results = data.get("results", [])
@@ -95,13 +110,93 @@ def fetch_blogposts(sess: requests.Session, space_key: str) -> list[dict]:
     return posts
 
 
+def fetch_blogposts_v2(sess: requests.Session, space_key: str) -> list[dict]:
+    """v1 컬렉션 엔드포인트가 제거된 사이트용 목록 조회 (v1 검색 API 사용).
+
+    v1 ``/search`` 는 살아 있으므로 CQL 로/blogpost 를 찾아 v1 형태=dict 로 정규화한다.
+    """
+    data = sess.get(
+        CONFLUENCE_BASE + "search",
+        params={
+            "cql": f"type=blogpost and space={space_key} order by created desc",
+            "limit": 100,
+            "expand": "version",
+        },
+        timeout=30,
+    )
+    data.raise_for_status()
+    payload = data.json() or {}
+    posts: list[dict] = []
+    for hit in payload.get("results", []) or []:
+        content = hit.get("content") or {}
+        cid = content.get("id")
+        if not cid:
+            continue
+        posts.append({
+            "id": str(cid),
+            "title": hit.get("title") or content.get("title"),
+            "type": "blogpost",
+            "version": content.get("version") or {},
+            "history": {"createdDate": hit.get("created") or "",
+                        "lastModified": hit.get("lastModified") or ""},
+        })
+    return posts
+
+
+def _v2_base_for(base: str) -> str:
+    """``.../wiki/rest/api/`` 형태 basePath 에서 v2 basePath 로 바꾼다."""
+
+    base = (base or CONFLUENCE_BASE).rstrip("/")
+    if base.endswith("/rest/api"):
+        return base[: -len("/rest/api")] + "/api/v2/"
+    if "/rest/api/" in base:
+        head = base[: base.index("/rest/api/")]
+        return f"{head}/wiki/api/v2/"
+    return CONFLUENCE_V2_BASE
+
+
+def _v2_body_storage(data: dict) -> str:
+    """v2 응답(dict)에서 storage 본문을 뽑아낸다."""
+
+    body = data.get("body") or {}
+    if not isinstance(body, dict):
+        return ""
+    storage = body.get("storage")
+    if isinstance(storage, dict):
+        return str(storage.get("value") or "")
+    if isinstance(storage, str):
+        return storage
+    return ""
+
+
 def fetch_blogpost_content(sess: requests.Session, post_id: str) -> str:
-    """블로그 게시물의 본문(storage 형식 HTML)을 반환한다."""
+    """블로그 게시물의 본문(storage 형식 HTML)을 반환한다.
+
+    v1 콘텐츠 엔드포인트가 제거된 사이트(HTTP 410)에서는 v2 API
+    (blogposts -> pages 순)로 폴백한다.
+    """
     r = sess.get(
         CONFLUENCE_BASE + f"content/{post_id}",
         params={"expand": "body.storage,history.createdBy,history.createdDate,version"},
         timeout=30,
     )
+    if _is_gone_response(r):
+        v2_base = _v2_base_for(CONFLUENCE_BASE)
+        for kind in ("blogposts", "pages"):
+            alt = sess.get(
+                f"{v2_base}{kind}/{post_id}",
+                params={"body-format": "storage"},
+                timeout=30,
+            )
+            if alt.status_code == 404:
+                continue
+            alt.raise_for_status()
+            value = _v2_body_storage(alt.json() or {})
+            if value:
+                return value
+        raise RuntimeError(
+            f"본문을 찾을 수 없습니다 (v1 엔드포인트 제거, v2 폴백 실패): {post_id}"
+        )
     r.raise_for_status()
     data = r.json()
     return data.get("body", {}).get("storage", {}).get("value", "")

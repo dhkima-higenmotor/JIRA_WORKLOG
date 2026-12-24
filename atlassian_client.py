@@ -260,6 +260,8 @@ class AtlassianClient:
         self.jira_base = f"{self.site}/rest/api/3/"
         self.agile_base = f"{self.site}/rest/agile/1.0/"
         self.confluence_base = f"{self.site}/wiki/rest/api/"
+        # v1 콘텐츠 엔드포인트가 제거된 사이트(HTTP 410) 대응용 v2basePath
+        self.confluence_v2_base = f"{self.site}/wiki/api/v2/"
         self.timeout = timeout
         self.max_retries = max_retries
         self.credentials = credentials or load_credentials(root)
@@ -797,16 +799,109 @@ class AtlassianClient:
             if start >= (data.get("totalSize") or data.get("size") or 0):
                 return results
 
+    # ------------------------------------------------------------------
+    # v1 콘텐츠 엔드포인트가 제거된 사이트 대응 (HTTP 410 GoneException)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_gone(exc: BaseException) -> bool:
+        """HTTP 410 (삭제된 deprecated 엔드포인트) 응답인지 판별한다."""
+
+        text = str(exc)
+        return getattr(exc, "status", None) == 410 or "GoneException" in text
+
+    def _space_key_map(self) -> dict[str, str]:
+        """v2 spaceId -> space KEY 매핑 (한 번만 조회하고 캐시한다).
+
+        페이지네이션은 무한 루프를 막기 위해 중복 id 가 나타나거나
+        MAX_PAGES 에 도달하면 즉시 멈춘다.
+        """
+
+        cached = getattr(self, "_space_key_cache", None)
+        if cached is not None:
+            return cached
+        mapping: dict[str, str] = {}
+        seen_ids: set[str] = set()
+        max_pages = 20
+        for _ in range(max_pages):
+            start = len(mapping)
+            try:
+                data = self._request(
+                    "GET",
+                    self.confluence_v2_base + "spaces",
+                    params={"limit": 100, "start": start},
+                ) or {}
+            except AtlassianError:
+                break
+            batch = list(data.get("results") or [])
+            fresh = 0
+            for sp in batch:
+                sid = str(sp.get("id"))
+                key = str(sp.get("key") or "")
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                fresh += 1
+                if key:
+                    mapping[sid] = key
+            if len(batch) < 100 or fresh == 0:
+                break
+        self._space_key_cache = mapping
+        return mapping
+
+    def confluence_content_v2(self, page_id: str | int, *, body: bool = True) -> dict | None:
+        """v2 API(blogposts -> pages 순)로 본문을 조회하고 v1 형태=dict 로 정규화한다."""
+
+        pid = str(page_id)
+        for kind, ctype in (("blogposts", "blogpost"), ("pages", "page")):
+            url = self.confluence_v2_base + f"{kind}/{pid}"
+            params = {"body-format": "storage"} if body else None
+            try:
+                data = self._request("GET", url, params=params, allow_404=True)
+            except AtlassianError as exc:
+                if self._is_gone(exc):
+                    continue
+                raise
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            raw_body = data.get("body") or {}
+            storage = raw_body.get("storage") if isinstance(raw_body, dict) else None
+            if isinstance(storage, dict):
+                value = str(storage.get("value") or "")
+            elif isinstance(storage, str):
+                value = storage
+            else:
+                value = ""
+            space_id = str(data.get("spaceId") or "")
+            return {
+                "id": str(data["id"]),
+                "type": ctype,
+                "title": data.get("title"),
+                "status": data.get("status"),
+                "version": data.get("version") or {},
+                "space": {"key": self._space_key_map().get(space_id, ""), "id": space_id},
+                "spaceId": space_id,
+                "body": {"storage": {"value": value, "representation": "storage"}},
+                "_source": "v2",
+                "_v2_kind": kind,
+            }
+        return None
+
     def confluence_page(self, page_id: str | int, *, body: bool = True) -> dict | None:
         expand = "version,space,ancestors"
         if body:
             expand += ",body.storage,body.view"
-        return self._request(
-            "GET",
-            self.confluence_base + f"content/{page_id}",
-            params={"expand": expand},
-            allow_404=True,
-        )
+        try:
+            return self._request(
+                "GET",
+                self.confluence_base + f"content/{page_id}",
+                params={"expand": expand},
+                allow_404=True,
+            )
+        except AtlassianError as exc:
+            # v1 콘텐츠 엔드포인트가 제거된 사이트에서는 v2 로 폴백한다.
+            if not self._is_gone(exc):
+                raise
+            return self.confluence_content_v2(page_id, body=body)
 
     def confluence_page_by_title(self, space_key: str, title: str) -> dict | None:
         data = self._request(
@@ -899,6 +994,40 @@ class AtlassianClient:
             return {"dry_run": True, "method": "POST", "url": url, "payload": payload}
         return self._request("POST", url, json_body=payload)
 
+    def confluence_update_content_v2(
+        self,
+        page_id: str | int,
+        title: str,
+        body_html: str,
+        current: dict,
+        next_version: int,
+        *,
+        version_comment: str | None = None,
+    ) -> dict:
+        """v2 API 로 본문을 갱신한다 (v1 콘텐츠 PUT 이 제거된 사이트 대응)."""
+
+        pid = str(page_id)
+        kind = current.get("_v2_kind") or (
+            "blogposts" if (current.get("type") == "blogpost") else "pages"
+        )
+        payload: dict[str, Any] = {
+            "id": pid,
+            "status": current.get("status") or "current",
+            "title": title,
+            "version": {"number": next_version},
+            "body": {"representation": "storage", "value": body_html},
+        }
+        if version_comment:
+            payload["version"]["message"] = version_comment
+        if kind == "pages" and current.get("spaceId"):
+            payload["spaceId"] = str(current["spaceId"])
+        url = self.confluence_v2_base + f"{kind}/{pid}"
+        result = self._request("PUT", url, json_body=payload)
+        if isinstance(result, dict):
+            result.setdefault("_source", "v2")
+            result["_v2_kind"] = kind
+        return result
+
     def confluence_update_page(
         self,
         page_id: str | int,
@@ -912,6 +1041,7 @@ class AtlassianClient:
         if current is None:
             raise AtlassianError(f"페이지를 찾을 수 없습니다: {page_id}", status=404)
         next_version = int((current.get("version") or {}).get("number") or 1) + 1
+        via_v2 = current.get("_source") == "v2"
 
         payload: dict[str, Any] = {
             "id": str(page_id),
@@ -926,14 +1056,31 @@ class AtlassianClient:
 
         url = self.confluence_base + f"content/{page_id}"
         if dry_run:
-            return {
+            out: dict[str, Any] = {
                 "dry_run": True,
                 "method": "PUT",
-                "url": url,
+                "url": (self.confluence_v2_base
+                        + f"{current.get('_v2_kind') or ('blogposts' if payload['type'] == 'blogpost' else 'pages')}/{page_id}")
+                if via_v2 else url,
                 "payload": payload,
                 "current_version": next_version - 1,
             }
-        return self._request("PUT", url, json_body=payload)
+            if via_v2:
+                out["_source"] = "v2"
+            return out
+        try:
+            return self._request("PUT", url, json_body=payload)
+        except AtlassianError as exc:
+            # v1 콘텐츠 PUT 이 제거된 사이트에서는 v2 로 폴백한다.
+            if not self._is_gone(exc):
+                raise
+            if not via_v2:
+                current = self.confluence_page(page_id, body=False) or {}
+                current.setdefault("_source", "v2")
+            return self.confluence_update_content_v2(
+                page_id, title, body_html, current, next_version,
+                version_comment=version_comment,
+            )
 
     def confluence_delete_page(self, page_id: str | int, *, dry_run: bool = True) -> dict:
         url = self.confluence_base + f"content/{page_id}"
