@@ -641,6 +641,7 @@ def cmd_conf_export(cli: AtlassianClient, args: argparse.Namespace) -> int:
     # weekly.py 는 기본 사이트 상수를 갖고 있으므로, --site 로 다른 사이트를
     # 지정한 경우에도 같은 사이트를 바라보도록 맞춘다.
     weekly.CONFLUENCE_BASE = f"{cli.site}/wiki/rest/api/"
+    weekly.CONFLUENCE_V2_BASE = f"{cli.site}/wiki/api/v2/"
     posts = _posts_for_export(cli, weekly, args)
 
     output_dir = Path(args.output_dir) if args.output_dir else DEFAULT_WEEKLY_OUTPUT_DIR

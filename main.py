@@ -40,6 +40,8 @@ APP_ACCENT_BG = "#d1fae5"
 APP_ACCENT_FG = "#065f46"
 APP_BTN_BG = "#e5e7eb"
 APP_BTN_BG_ACTIVE = "#d1d5db"
+APP_DANGER = "#ef4444"
+APP_DANGER_DARK = "#dc2626"
 
 
 def _normalize_font_family(family: str, root=None) -> str:
@@ -307,6 +309,12 @@ def setup_modern_ttk_style(root, scale=None) -> str:
                     padding=pad_primary, font="AppBold")
     style.map("Primary.TButton",
               background=[("active", APP_ACCENT_DARK), ("disabled", APP_BG)],
+              foreground=[("disabled", "#9ca3af")])
+    style.configure("Danger.TButton", background=APP_DANGER, foreground="#ffffff",
+                    borderwidth=0, relief="flat", focusthickness=0, focuscolor="none",
+                    padding=pad_primary, font="AppBold")
+    style.map("Danger.TButton",
+              background=[("active", APP_DANGER_DARK), ("disabled", APP_BG)],
               foreground=[("disabled", "#9ca3af")])
 
     # 입력 위젯 (flat solid 1px)
@@ -685,6 +693,24 @@ def add_worklog_remote(issue_key, time_spent, comment, started,
     )
     r.raise_for_status()
     return r.json()
+
+def delete_worklog_remote(issue_key, worklog_id, api_token=None, user_email=None):
+    url = f"{BASE_URL}issue/{issue_key}/worklog/{worklog_id}"
+    headers = {
+        "Accept": "application/json",
+    }
+    if api_token is None:
+        api_token = read_text("jira_api_token.txt")
+    if user_email is None:
+        raise ValueError("User email is required.")
+    r = requests.delete(
+        url,
+        auth=HTTPBasicAuth(user_email, api_token),
+        headers=headers,
+        timeout=30,
+    )
+    r.raise_for_status()
+    return True
 
 def get_user_groups(sess: requests.Session, account_id: str) -> list[dict]:
     r = sess.get(
@@ -2364,6 +2390,13 @@ class JiraWorklogGUI(tk.Tk):
         self.btn_query.pack(side=tk.LEFT)
         self.btn_log_work = ttk.Button(frm, text="워크로그추가", style="Primary.TButton", command=self.on_log_work)
         self.btn_log_work.pack(side=tk.LEFT, padx=(10, 0))
+        self.btn_delete_worklog = ttk.Button(
+            frm,
+            text="워크로그 삭제",
+            style="Danger.TButton",
+            command=self.on_delete_worklog,
+        )
+        self.btn_delete_worklog.pack(side=tk.LEFT, padx=(10, 0))
         self.btn_weekly_draft = ttk.Button(frm, text="주간업무초안", command=self.on_weekly_draft)
         self.btn_weekly_draft.pack(side=tk.LEFT, padx=(10, 0))
         self.btn_weekly = ttk.Button(frm, text="Weekly", command=self.on_weekly)
@@ -2371,19 +2404,6 @@ class JiraWorklogGUI(tk.Tk):
 
         self.progress = ttk.Label(frm, text="●", font="AppLarge", foreground="green")
         self.progress.pack(side=tk.RIGHT, padx=(10, 0))
-
-        # 글자 크기(배율) 선택: 메인 창 + 팝업 전체에 즉시 적용되고 저장된다.
-        self.cbo_font_scale = ttk.Combobox(
-            frm,
-            width=6,
-            state="readonly",
-            justify=tk.CENTER,
-            values=[f"{pct}%" for pct in FONT_SCALE_CHOICES],
-        )
-        self.cbo_font_scale.pack(side=tk.RIGHT)
-        self.cbo_font_scale.bind("<<ComboboxSelected>>", self._on_font_scale_select)
-        ttk.Label(frm, text="글자 크기").pack(side=tk.RIGHT, padx=(12, 4))
-        self._sync_font_scale_widget()
 
     def _build_table(self):
         frm = ttk.Frame(self, padding=(10, 5, 10, 5))
@@ -2419,11 +2439,26 @@ class JiraWorklogGUI(tk.Tk):
         frm.pack(side=tk.BOTTOM, fill=tk.X)
         self.lbl_status = ttk.Label(frm, text="전체합계시간: 0.00 h", font="AppLarge", foreground="red")
         self.lbl_status.pack(side=tk.LEFT)
+
+        # 글자 크기(배율) 선택: 메인 창 + 팝업 전체에 즉시 적용되고 저장된다.
+        self.cbo_font_scale = ttk.Combobox(
+            frm,
+            width=6,
+            state="readonly",
+            justify=tk.CENTER,
+            values=[f"{pct}%" for pct in FONT_SCALE_CHOICES],
+        )
+        self.cbo_font_scale.pack(side=tk.RIGHT)
+        self.cbo_font_scale.bind("<<ComboboxSelected>>", self._on_font_scale_select)
+        self.lbl_font_scale = ttk.Label(frm, text="글자 크기")
+        self.lbl_font_scale.pack(side=tk.RIGHT, padx=(12, 4))
+        self._sync_font_scale_widget()
+
         self.lbl_hint = ttk.Label(
             frm,
             text="* Issue Key 셀을 더블클릭하면 해당 이슈의 정보를 확인할 수 있습니다.\n* Started, TimeSpent, Comment 셀을 더블클릭후 수정하면 Jira에 바로 반영됩니다."
         )
-        self.lbl_hint.pack(side=tk.RIGHT)
+        self.lbl_hint.pack(side=tk.RIGHT, padx=(10, 0))
 
     def on_select_query_date(self):
         current_date_str = self.entry_date.get().strip()
@@ -2485,6 +2520,139 @@ class JiraWorklogGUI(tk.Tk):
                 self._lock_ui(False)
 
         self.after(10, do_open)
+
+    def on_delete_worklog(self):
+        if self._worker and self._worker.is_alive():
+            messagebox.showinfo("안내", "이미 작업 중입니다. 잠시만 기다려주세요.")
+            return
+        if not self._session or not self._auth_email or not self._api_token:
+            messagebox.showwarning("경고", "인증 정보가 설정되지 않아 워크로그를 삭제할 수 없습니다.")
+            return
+
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showwarning("선택 확인", "삭제할 워크로그를 목록에서 선택해주세요.")
+            return
+
+        if self._entry_popup:
+            try:
+                self._entry_popup.destroy()
+            except Exception:
+                pass
+            self._entry_popup = None
+
+        targets = []
+        for rowid in selected:
+            vals = self.tree.item(rowid, "values")
+            if not vals or len(vals) < 2:
+                continue
+            issue_key = str(vals[self.cols.index("issueKey")]).strip()
+            worklog_id = str(vals[self.cols.index("worklogId")]).strip()
+            if not issue_key or not worklog_id:
+                continue
+            started = str(vals[self.cols.index("started")]) if len(vals) > 2 else ""
+            time_spent = str(vals[self.cols.index("timeSpent")]) if len(vals) > 3 else ""
+            comment = str(vals[self.cols.index("commentText")]) if len(vals) > 5 else ""
+            targets.append((rowid, issue_key, worklog_id, started, time_spent, comment))
+
+        if not targets:
+            messagebox.showwarning("선택 확인", "삭제할 수 있는 유효한 워크로그가 선택되지 않았습니다.")
+            return
+
+        if len(targets) == 1:
+            _, issue_key, worklog_id, started, time_spent, comment = targets[0]
+            comment_preview = comment if len(comment) <= 60 else comment[:60] + "..."
+            msg = (
+                "선택한 워크로그를 삭제하시겠습니까?\n\n"
+                f"Issue Key: {issue_key}\n"
+                f"Worklog ID: {worklog_id}\n"
+                f"Started: {started}\n"
+                f"TimeSpent: {time_spent}\n"
+                f"Comment: {comment_preview}"
+            )
+        else:
+            lines = [
+                f"- {issue_key} / {worklog_id} ({started}, {time_spent})"
+                for _, issue_key, worklog_id, started, time_spent, _ in targets[:5]
+            ]
+            if len(targets) > 5:
+                lines.append(f"... 외 {len(targets) - 5}건")
+            msg = f"선택한 {len(targets)}개의 워크로그를 삭제하시겠습니까?\n\n" + "\n".join(lines)
+
+        confirmed = messagebox.askyesno(
+            "워크로그 삭제 확인",
+            msg,
+            icon="warning",
+            default="no",
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        self._lock_ui(True)
+        self._worker = threading.Thread(
+            target=self._run_delete_worklog_worker,
+            args=(targets,),
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _run_delete_worklog_worker(self, targets):
+        deleted = []
+        failed = []
+        for rowid, issue_key, worklog_id, _, _, _ in targets:
+            try:
+                delete_worklog_remote(
+                    issue_key,
+                    worklog_id,
+                    api_token=self._api_token,
+                    user_email=self._auth_email,
+                )
+                deleted.append((rowid, issue_key, worklog_id))
+            except Exception as e:
+                failed.append((issue_key, worklog_id, str(e)))
+        self.after(0, self._on_delete_worklog_done, deleted, failed)
+
+    def _on_delete_worklog_done(self, deleted, failed):
+        for rowid, _, _ in deleted:
+            if self.tree.exists(rowid):
+                self.tree.delete(rowid)
+
+        remaining_rows = [
+            self.tree.item(item, "values") for item in self.tree.get_children()
+        ]
+        self._df_display = pd.DataFrame(remaining_rows, columns=list(self.cols))
+        self._update_duplicate_tags()
+        self._update_total_hours()
+        self._lock_ui(False)
+
+        if not failed:
+            text = (
+                "선택한 워크로그가 삭제되었습니다."
+                if len(deleted) == 1
+                else f"{len(deleted)}개의 워크로그가 삭제되었습니다."
+            )
+            messagebox.showinfo("삭제 완료", text, parent=self)
+        elif deleted:
+            err_lines = [
+                f"- {issue_key} / {worklog_id}: {err}"
+                for issue_key, worklog_id, err in failed
+            ]
+            messagebox.showwarning(
+                "일부 삭제 실패",
+                f"{len(deleted)}개 삭제 완료, {len(failed)}개 삭제 실패:\n\n" + "\n".join(err_lines),
+                parent=self,
+            )
+        else:
+            err_lines = [
+                f"- {issue_key} / {worklog_id}: {err}"
+                for issue_key, worklog_id, err in failed
+            ]
+            messagebox.showerror(
+                "삭제 실패",
+                "워크로그 삭제 중 오류가 발생했습니다:\n\n" + "\n".join(err_lines),
+                parent=self,
+            )
 
     def on_weekly_draft(self):
         if self._worker and self._worker.is_alive():
@@ -2713,6 +2881,8 @@ class JiraWorklogGUI(tk.Tk):
         state = tk.DISABLED if lock else tk.NORMAL
         self.btn_query.config(state=state)
         self.btn_log_work.config(state=state)
+        if hasattr(self, "btn_delete_worklog"):
+            self.btn_delete_worklog.config(state=state)
         if lock:
             self.progress.config(foreground="red")
             self._start_blinking()
