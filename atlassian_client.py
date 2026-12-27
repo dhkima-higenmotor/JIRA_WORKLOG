@@ -904,27 +904,103 @@ class AtlassianClient:
             return self.confluence_content_v2(page_id, body=body)
 
     def confluence_page_by_title(self, space_key: str, title: str) -> dict | None:
-        data = self._request(
-            "GET",
-            self.confluence_base + "content",
-            params={
-                "spaceKey": space_key,
-                "title": title,
-                "type": "page",
-                "expand": "version,space,body.storage",
-            },
-            allow_404=True,
-        )
+        try:
+            data = self._request(
+                "GET",
+                self.confluence_base + "content",
+                params={
+                    "spaceKey": space_key,
+                    "title": title,
+                    "type": "page",
+                    "expand": "version,space,body.storage",
+                },
+                allow_404=True,
+            )
+        except AtlassianError as exc:
+            # v1 콘텐츠 조회가 제거된 사이트(HTTP 410)에서는 CQL 검색으로 폴백한다.
+            if not self._is_gone(exc):
+                raise
+            return self._confluence_page_by_title_cql(space_key, title)
         results = ((data or {}).get("results") or []) if data else []
         return results[0] if results else None
 
+    def _confluence_page_by_title_cql(self, space_key: str, title: str) -> dict | None:
+        """v1 ``content`` 가 제거된 사이트에서 CQL(type=page AND space=... AND
+        title=...)로 제목 일치를 찾고, 가능하면 v2 로 버전/상태를 보강한다.
+
+        CQL ``title=`` 는 토크나이징 때문에 부분 일치를 반환할 수 있으므로
+        클라이언트에서 정확 일치만 accepted 한다. 찾은 id 는 v2 GET 으로
+        보강하되, 보강 실패해도 id 기반 최소 dict 를 돌려준다(동기화는 id 만 사용).
+        """
+        safe_title = (title or "").replace('"', '\\"')
+        cql = f'type=page AND space="{space_key}" AND title="{safe_title}"'
+        found_id: str | None = None
+        start = 0
+        for _ in range(10):  # 페이지네이션 상한 (무한 루프 방지)
+            data = self._request(
+                "GET",
+                self.confluence_base + "search",
+                params={"cql": cql, "start": start, "limit": 50},
+            ) or {}
+            batch = list(data.get("results") or [])
+            for item in batch:
+                content = (item or {}).get("content") or {}
+                if content.get("title") == title and content.get("id"):
+                    found_id = str(content["id"])
+                    break
+            if found_id or len(batch) < 50:
+                break
+            start += len(batch)
+        if not found_id:
+            return None
+        try:
+            full = self.confluence_content_v2(found_id, body=False)
+            if isinstance(full, dict) and full.get("id"):
+                return full
+        except AtlassianError:
+            pass
+        return {
+            "id": found_id,
+            "type": "page",
+            "title": title,
+            "space": {"key": space_key},
+            "_source": "cql",
+        }
+
     def confluence_children(self, page_id: str | int, *, limit: int = 100) -> list[dict]:
-        data = self._request(
-            "GET",
-            self.confluence_base + f"content/{page_id}/child/page",
-            params={"limit": min(limit, 100), "expand": "version"},
-        ) or {}
-        return list(data.get("results") or [])
+        try:
+            data = self._request(
+                "GET",
+                self.confluence_base + f"content/{page_id}/child/page",
+                params={"limit": min(limit, 100), "expand": "version"},
+            ) or {}
+            return list(data.get("results") or [])
+        except AtlassianError as exc:
+            # v1 콘텐츠 조회가 제거된 사이트(HTTP 410)에서는 v2 children 으로 폴백한다.
+            if not self._is_gone(exc):
+                raise
+            return self._confluence_children_v2(page_id, limit=limit)
+
+    def _confluence_children_v2(self, page_id: str | int, *, limit: int = 100) -> list[dict]:
+        """v2 API(``pages/{id}/children``)로 자식 페이지를 조회하고 커서를 따라간다."""
+        results: list[dict] = []
+        url: str | None = self.confluence_v2_base + f"pages/{page_id}/children"
+        params: dict | None = {"limit": min(limit, 100)}
+        for _ in range(20):  # 커서 페이지네이션 상한
+            if not url or len(results) >= limit:
+                break
+            data = self._request("GET", url, params=params) or {}
+            batch = list(data.get("results") or [])
+            for item in batch:
+                if isinstance(item, dict):
+                    item.setdefault("type", "page")
+                results.append(item)
+            nxt = ((data.get("_links") or {}).get("next")) or ""
+            if not nxt or len(results) >= limit:
+                break
+            url = self.site + nxt if nxt.startswith("/") else nxt
+            params = None  # 커서는 URL 에 이미 포함되어 있다.
+        return results[:limit]
 
     def confluence_blogposts(self, space_key: str, *, limit: int = 100) -> list[dict]:
         # v1 content 는 orderBy=created 를 거부하므로 정렬은 클라이언트에서 한다.
