@@ -36,9 +36,9 @@ GUI가 없는 환경(원격 서버·스케줄러·에이전트)에서도 **`atla
 * **CLI**: `jira weekly-draft --date <날짜> --user <대상>` 으로 동일한 엑셀을 생성합니다 (`--dry-run`/`--open` 지원).
 
 ### 3. Confluence 주간 업무 가져오기 (`weekly/weekly.py` / `weekly.bat`)
-* **Space 별 블로그 조회**: Confluence의 Space 목록을 불러와 등록된 블로그 게시물(주간 보고 등)을 가져옵니다.
+* **Space 별 블로그 조회**: Confluence의 Space 목록을 불러와 등록된 블로그 게시물(주간 보고 등)을 가져옵니다. Confluence Cloud의 v1 엔드포인트 제거(HTTP 410) 시 v2 API(`/wiki/api/v2/`) 커서 페이지네이션으로 자동 폴백하여 Space 목록, 전체 블로그 게시물, 작성자·작성일·버전 정보를 누락 없이 조회합니다.
 * **Markdown/PPTX 변환**: HTML 기반의 Confluence 포맷을 깔끔한 마크다운(`.md`) 또는 표 서식이 적용된 PPTX(`.pptx`)로 정제하여 `weekly/output/` 폴더에 저장합니다.
-* **CLI**: `conf spaces` / `conf blogposts --space <KEY>` 로 목록을 확인하고, `conf export --id <ID>` 또는 `conf export --space <KEY> --all` 로 GUI 없이 동일하게 내보냅니다.
+* **CLI**: `conf spaces` / `conf blogposts --space <KEY>` 로 목록을 확인하고, `conf export --id <ID>` 또는 `conf export --space <KEY> --all` 로 GUI 없이 동일하게 내보냅니다. (`--output-dir` 로 공유폴더 등 원하는 경로에 직접 저장 가능)
 
 ---
 
@@ -189,6 +189,7 @@ cd D:\github\JIRA_WORKLOG
 | `atlassian_cli.py` | 실행 파일 | 통합 CLI. 기존 조회/쓰기 + GUI 대응 명령(`jira daily`, `jira weekly-draft`, `auth`, `conf export` 등) |
 | `atlassian_selftest.py` | 검증 | 읽기+쓰기 왕복 자체 점검 (Confluence 개인 스페이스 / Jira 테스트 프로젝트) |
 | `tests/test_worklog_cli.py` | 검증 | 네트워크 없이 날짜 계산/행 생성/엑셀/파서를 검증하는 단위 테스트 |
+| `tests/test_weekly_confluence_v2.py` | 검증 | Confluence v1 410/404 → v2 폴백·커서 페이지네이션·작성자 조회 오프라인 단위 테스트 |
 | `docs/CLI.md` | 문서 | CLI 전체 레퍼런스, GUI 대응표, 자동화 예시 |
 | `jira_api_token.txt` | 보안 | 발급받은 Jira API Token 저장 파일 (외부 유출 주의) |
 | `jira_api_email.txt` | 인증 | 인증용 사용자의 이메일 주소 저장 파일 |
@@ -204,7 +205,7 @@ Hermes agent나 스케줄러가 이 PC에서 Jira/Confluence를 직접 조회·�
 
 ### 동작 방식
 
-* 인증: `HTTPBasicAuth(이메일, API 토큰)` 단일 세션을 Jira(`/rest/api/3/`)와 Confluence(`/wiki/rest/api/`)에 공용 사용
+* 인증: `HTTPBasicAuth(이메일, API 토큰)` 단일 세션을 Jira(`/rest/api/3/`)와 Confluence(`/wiki/rest/api/`, deprecated v1 HTTP 410 시 `/wiki/api/v2/` 자동 폴백)에 공용 사용
 * 토큰 보호: 어떤 출력에도 토큰을 남기지 않고 `auth=dh***@higenrnm.com token_len=192` 형태로만 표시
 * 안전장치: 조회/로컬 파일 생성은 즉시 실행, **서버 쓰기**(생성/수정/삭제)는 `--apply` 를 줘야 실제 반영 (기본 dry-run)
 * 실행 인터프리터: 반드시 `D:\github\JIRA_WORKLOG\.venv\Scripts\python.exe` 사용 (`requests`/`pandas`/`python-pptx` 의존)

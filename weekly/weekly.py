@@ -9,6 +9,7 @@ import subprocess
 import threading
 from html import unescape as _html_unescape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from requests.auth import HTTPBasicAuth
@@ -39,6 +40,65 @@ def _is_gone_response(resp) -> bool:
     except Exception:
         return True
 
+
+def _is_removed_v1_response(resp) -> bool:
+    """v1 엔드포인트 제거(410) 또는 미존재(404) 응답인지 판별한다."""
+
+    return _is_gone_response(resp) or getattr(resp, "status_code", None) == 404
+
+
+def _site_origin_for(base: str) -> str:
+    """Confluence base URL에서 ``scheme://netloc`` origin만 추출한다."""
+
+    parts = urlsplit(base or CONFLUENCE_BASE)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _next_v2_url(data: dict, base: str) -> str | None:
+    """v2 응답의 ``_links.next`` 를 절대 URL로 변환한다.
+
+    Confluence v2 ``_links.next`` 는 ``/wiki/api/v2/...`` 처럼 ``/wiki`` 로
+    시작하므로, ``CONFLUENCE_V2_BASE`` 가 아니라 origin 에 이어 붙여야 한다.
+    """
+
+    nxt = ((data.get("_links") or {}).get("next")) or ""
+    if not nxt:
+        return None
+    if nxt.startswith("/"):
+        return _site_origin_for(base) + nxt
+    return nxt
+
+
+def _resolve_author_names(sess: requests.Session, author_ids: list[str]) -> dict[str, str]:
+    """accountId 목록을 ``GET /wiki/rest/api/user/bulk`` 로 displayName 매핑한다."""
+
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for aid in author_ids:
+        if aid and aid not in seen:
+            seen.add(aid)
+            unique_ids.append(aid)
+
+    names: dict[str, str] = {}
+    for i in range(0, len(unique_ids), 50):
+        chunk = unique_ids[i : i + 50]
+        try:
+            r = sess.get(
+                CONFLUENCE_BASE + "user/bulk",
+                params={"accountId": chunk},
+                timeout=30,
+            )
+            r.raise_for_status()
+            for u in (r.json() or {}).get("results", []) or []:
+                uid = u.get("accountId")
+                name = u.get("displayName") or u.get("publicName") or ""
+                if uid and name:
+                    names[str(uid)] = str(name)
+        except Exception:
+            # 작성자 이름 조회 실패로 블로그 목록 자체가 중단되지 않도록 무시한다.
+            continue
+    return names
+
 # ─── 공통 유틸 ────────────────────────────────────────────────────────────────
 
 def read_text(path: Path) -> str:
@@ -56,6 +116,33 @@ def get_session(user_email: str, api_token: str) -> requests.Session:
 
 # ─── Confluence API 함수 ──────────────────────────────────────────────────────
 
+def fetch_spaces_v2(sess: requests.Session) -> list[dict]:
+    """v1 ``/space`` 제거(410/404) 시 v2 ``/spaces`` 커서 페이지네이션으로 조회한다."""
+
+    v2_base = _v2_base_for(CONFLUENCE_BASE)
+    spaces: list[dict] = []
+    seen_ids: set[str] = set()
+    url: str | None = v2_base + "spaces"
+    params: dict | None = {"type": "global", "limit": 100}
+    max_pages = 30
+    for _ in range(max_pages):
+        if not url:
+            break
+        r = sess.get(url, params=params, timeout=30)
+        r.raise_for_status()
+        data = r.json() or {}
+        for sp in data.get("results", []) or []:
+            sid = str(sp.get("id") or "")
+            if sid and sid in seen_ids:
+                continue
+            if sid:
+                seen_ids.add(sid)
+            spaces.append(sp)
+        url = _next_v2_url(data, CONFLUENCE_BASE)
+        params = None
+    return spaces
+
+
 def fetch_spaces(sess: requests.Session) -> list[dict]:
     """사용 가능한 모든 Confluence Space 목록을 반환한다."""
     spaces = []
@@ -67,6 +154,8 @@ def fetch_spaces(sess: requests.Session) -> list[dict]:
             params={"start": start, "limit": limit, "type": "global"},
             timeout=30,
         )
+        if _is_removed_v1_response(r):
+            return fetch_spaces_v2(sess)
         r.raise_for_status()
         data = r.json()
         results = data.get("results", [])
@@ -80,7 +169,9 @@ def fetch_spaces(sess: requests.Session) -> list[dict]:
     return spaces
 
 
-def fetch_blogposts(sess: requests.Session, space_key: str) -> list[dict]:
+def fetch_blogposts(
+    sess: requests.Session, space_key: str, space_id: str | None = None
+) -> list[dict]:
     """주어진 Space의 블로그 게시물 목록을 반환한다."""
     posts: list[dict] = []
     start = 0
@@ -98,28 +189,95 @@ def fetch_blogposts(sess: requests.Session, space_key: str) -> list[dict]:
             },
             timeout=30,
         )
-        if _is_gone_response(r):
-            return fetch_blogposts_v2(sess, space_key)
+        if _is_removed_v1_response(r):
+            return fetch_blogposts_v2(sess, space_key, space_id=space_id)
         r.raise_for_status()
         data = r.json()
         results = data.get("results", [])
         posts.extend(results)
         size = data.get("size", 0)
         start += size
-        if start >= data.get("size", 0) + (start - size) or size < limit:
+        if size == 0 or size < limit:
             break
     return posts
 
 
-def fetch_blogposts_v2(sess: requests.Session, space_key: str) -> list[dict]:
-    """v1 컬렉션 엔드포인트가 제거된 사이트용 목록 조회 (v1 검색 API 사용).
+def fetch_blogposts_v2(
+    sess: requests.Session, space_key: str, space_id: str | None = None
+) -> list[dict]:
+    """v1 컬렉션 엔드포인트가 제거된 사이트용 블로그 목록 조회.
 
-    v1 ``/search`` 는 살아 있으므로 CQL 로/blogpost 를 찾아 v1 형태=dict 로 정규화한다.
+    우선 v2 ``/spaces/{spaceId}/blogposts`` 커서 페이지네이션으로 전체를 가져오고
+    작성자 이름을 ``user/bulk`` 로 보강한다. ``spaceId`` 를 찾지 못한 경우에만
+    v1 ``/search`` (따옴표 CQL)로 폴백한다.
     """
+    v2_base = _v2_base_for(CONFLUENCE_BASE)
+    resolved_space_id = str(space_id) if space_id else None
+    if not resolved_space_id:
+        sr = sess.get(
+            v2_base + "spaces",
+            params={"keys": space_key, "limit": 10},
+            timeout=30,
+        )
+        if sr.status_code == 200:
+            sresults = (sr.json() or {}).get("results") or []
+            matched = next(
+                (s for s in sresults if str(s.get("key") or "") == space_key),
+                sresults[0] if sresults else None,
+            )
+            if matched and matched.get("id"):
+                resolved_space_id = str(matched["id"])
+
+    if resolved_space_id:
+        raw_posts: list[dict] = []
+        seen_ids: set[str] = set()
+        url: str | None = f"{v2_base}spaces/{resolved_space_id}/blogposts"
+        params: dict | None = {"limit": 100, "sort": "-created-date"}
+        max_pages = 30
+        for _ in range(max_pages):
+            if not url:
+                break
+            br = sess.get(url, params=params, timeout=30)
+            br.raise_for_status()
+            payload = br.json() or {}
+            for bp in payload.get("results", []) or []:
+                cid = bp.get("id")
+                if not cid:
+                    continue
+                cid_str = str(cid)
+                if cid_str in seen_ids:
+                    continue
+                seen_ids.add(cid_str)
+                raw_posts.append(bp)
+            url = _next_v2_url(payload, CONFLUENCE_BASE)
+            params = None
+
+        author_names = _resolve_author_names(
+            sess, [str(bp.get("authorId") or "") for bp in raw_posts]
+        )
+        posts: list[dict] = []
+        for bp in raw_posts:
+            cid = str(bp["id"])
+            aid = str(bp.get("authorId") or "")
+            created_at = bp.get("createdAt") or ""
+            posts.append({
+                "id": cid,
+                "title": bp.get("title") or "",
+                "type": "blogpost",
+                "version": bp.get("version") or {},
+                "createdAt": created_at,
+                "history": {
+                    "createdDate": created_at,
+                    "createdBy": {"displayName": author_names.get(aid, "")},
+                },
+            })
+        return posts
+
+    safe_key = (space_key or "").replace('"', '\\"')
     data = sess.get(
         CONFLUENCE_BASE + "search",
         params={
-            "cql": f"type=blogpost and space={space_key} order by created desc",
+            "cql": f'type=blogpost and space="{safe_key}" order by created desc',
             "limit": 100,
             "expand": "version",
         },
@@ -127,7 +285,7 @@ def fetch_blogposts_v2(sess: requests.Session, space_key: str) -> list[dict]:
     )
     data.raise_for_status()
     payload = data.json() or {}
-    posts: list[dict] = []
+    posts = []
     for hit in payload.get("results", []) or []:
         content = hit.get("content") or {}
         cid = content.get("id")
@@ -181,7 +339,7 @@ def fetch_blogpost_content(sess: requests.Session, post_id: str) -> str:
         params={"expand": "body.storage,history.createdBy,history.createdDate,version"},
         timeout=30,
     )
-    if _is_gone_response(r):
+    if _is_removed_v1_response(r):
         v2_base = _v2_base_for(CONFLUENCE_BASE)
         for kind in ("blogposts", "pages"):
             alt = sess.get(
@@ -192,9 +350,7 @@ def fetch_blogpost_content(sess: requests.Session, post_id: str) -> str:
             if alt.status_code == 404:
                 continue
             alt.raise_for_status()
-            value = _v2_body_storage(alt.json() or {})
-            if value:
-                return value
+            return _v2_body_storage(alt.json() or {})
         raise RuntimeError(
             f"본문을 찾을 수 없습니다 (v1 엔드포인트 제거, v2 폴백 실패): {post_id}"
         )
@@ -963,7 +1119,7 @@ class ConfluenceBlogApp(tk.Tk):
         if idx < 0 or idx >= len(self._spaces):
             return
         space = self._spaces[idx]
-        self._load_blogposts(space["key"])
+        self._load_blogposts(space["key"], space.get("id"))
 
     def _on_post_select(self, event=None):
         selected = self.tree.selection()
@@ -1041,7 +1197,7 @@ class ConfluenceBlogApp(tk.Tk):
             self._set_status("로드된 Space가 없습니다.")
             self._lock_ui(False)
 
-    def _load_blogposts(self, space_key: str):
+    def _load_blogposts(self, space_key: str, space_id: str | None = None):
         if self._is_busy():
             return
         self._set_status(f"'{space_key}' Space의 블로그 목록 불러오는 중…")
@@ -1050,13 +1206,15 @@ class ConfluenceBlogApp(tk.Tk):
         self.btn_export.config(state=tk.DISABLED)
         self.btn_export_pptx.config(state=tk.DISABLED)
         self.btn_export_all.config(state=tk.DISABLED)
-        t = threading.Thread(target=self._worker_load_posts, args=(space_key,), daemon=True)
+        t = threading.Thread(
+            target=self._worker_load_posts, args=(space_key, space_id), daemon=True
+        )
         t.start()
         self._worker = t
 
-    def _worker_load_posts(self, space_key: str):
+    def _worker_load_posts(self, space_key: str, space_id: str | None = None):
         try:
-            posts = fetch_blogposts(self._session, space_key)
+            posts = fetch_blogposts(self._session, space_key, space_id=space_id)
             self.after(0, self._on_posts_loaded, posts)
         except Exception as e:
             self.after(0, self._handle_error, e)
