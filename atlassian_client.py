@@ -759,20 +759,71 @@ class AtlassianClient:
     def confluence_spaces(
         self, *, limit: int = 25, space_type: str = "global", start: int = 0
     ) -> list[dict]:
-        data = self._request(
-            "GET",
-            self.confluence_base + "space",
-            params={"start": start, "limit": min(limit, 500), "type": space_type},
-        ) or {}
-        return list(data.get("results") or [])
+        try:
+            data = self._request(
+                "GET",
+                self.confluence_base + "space",
+                params={"start": start, "limit": min(limit, 500), "type": space_type},
+            ) or {}
+            return list(data.get("results") or [])
+        except AtlassianError as exc:
+            if not self._is_gone(exc):
+                raise
+            return self._confluence_spaces_v2(
+                limit=limit, space_type=space_type, start=start
+            )
+
+    def _confluence_spaces_v2(
+        self, *, limit: int = 25, space_type: str = "global", start: int = 0
+    ) -> list[dict]:
+        results: list[dict] = []
+        seen_ids: set[str] = set()
+        target = max(0, start) + max(0, limit)
+        if target == 0:
+            return []
+        url: str | None = self.confluence_v2_base + "spaces"
+        params: dict[str, Any] | None = {"limit": min(max(target, 25), 250)}
+        # v2 /spaces 는 type=all 을 400 으로 거부하므로 all/빈값일 때 생략한다.
+        if space_type and space_type.lower() != "all":
+            params["type"] = space_type
+        for _ in range(20):
+            if not url or len(results) >= target:
+                break
+            data = self._request("GET", url, params=params) or {}
+            for sp in data.get("results") or []:
+                sid = str(sp.get("id") or "")
+                if sid and sid in seen_ids:
+                    continue
+                if sid:
+                    seen_ids.add(sid)
+                results.append(sp)
+            url = self._v2_next_url(data)
+            params = None
+        return results[start : start + limit]
 
     def confluence_space(self, space_key: str) -> dict | None:
-        return self._request(
-            "GET",
-            self.confluence_base + f"space/{space_key}",
-            params={"expand": "description.plain,homepage"},
-            allow_404=True,
-        )
+        try:
+            return self._request(
+                "GET",
+                self.confluence_base + f"space/{space_key}",
+                params={"expand": "description.plain,homepage"},
+                allow_404=True,
+            )
+        except AtlassianError as exc:
+            if not self._is_gone(exc):
+                raise
+            data = self._request(
+                "GET",
+                self.confluence_v2_base + "spaces",
+                params={"keys": space_key, "limit": 10},
+            ) or {}
+            results = list(data.get("results") or [])
+            if not results:
+                return None
+            return next(
+                (s for s in results if str(s.get("key") or "") == space_key),
+                results[0],
+            )
 
     def confluence_search(
         self, cql: str, *, limit: int = 25, expand: str | None = None, all_pages: bool = False
@@ -809,11 +860,19 @@ class AtlassianClient:
         text = str(exc)
         return getattr(exc, "status", None) == 410 or "GoneException" in text
 
+    def _v2_next_url(self, data: dict) -> str | None:
+        """v2 응답의 ``_links.next`` 를 절대 URL로 변환한다."""
+
+        nxt = ((data.get("_links") or {}).get("next")) or ""
+        if not nxt:
+            return None
+        return self.site + nxt if nxt.startswith("/") else nxt
+
     def _space_key_map(self) -> dict[str, str]:
         """v2 spaceId -> space KEY 매핑 (한 번만 조회하고 캐시한다).
 
-        페이지네이션은 무한 루프를 막기 위해 중복 id 가 나타나거나
-        MAX_PAGES 에 도달하면 즉시 멈춘다.
+        커서 페이지네이션(``_links.next``)을 따르며, 중복 id 와 MAX_PAGES 로
+        무한 루프를 막는다.
         """
 
         cached = getattr(self, "_space_key_cache", None)
@@ -821,15 +880,14 @@ class AtlassianClient:
             return cached
         mapping: dict[str, str] = {}
         seen_ids: set[str] = set()
+        url: str | None = self.confluence_v2_base + "spaces"
+        params: dict[str, Any] | None = {"limit": 100}
         max_pages = 20
         for _ in range(max_pages):
-            start = len(mapping)
+            if not url:
+                break
             try:
-                data = self._request(
-                    "GET",
-                    self.confluence_v2_base + "spaces",
-                    params={"limit": 100, "start": start},
-                ) or {}
+                data = self._request("GET", url, params=params) or {}
             except AtlassianError:
                 break
             batch = list(data.get("results") or [])
@@ -843,8 +901,10 @@ class AtlassianClient:
                 fresh += 1
                 if key:
                     mapping[sid] = key
-            if len(batch) < 100 or fresh == 0:
+            if fresh == 0:
                 break
+            url = self._v2_next_url(data)
+            params = None
         self._space_key_cache = mapping
         return mapping
 
@@ -1004,16 +1064,21 @@ class AtlassianClient:
 
     def confluence_blogposts(self, space_key: str, *, limit: int = 100) -> list[dict]:
         # v1 content 는 orderBy=created 를 거부하므로 정렬은 클라이언트에서 한다.
-        data = self._request(
-            "GET",
-            self.confluence_base + "content",
-            params={
-                "spaceKey": space_key,
-                "type": "blogpost",
-                "limit": min(limit, 100),
-                "expand": "version,history",
-            },
-        ) or {}
+        try:
+            data = self._request(
+                "GET",
+                self.confluence_base + "content",
+                params={
+                    "spaceKey": space_key,
+                    "type": "blogpost",
+                    "limit": min(limit, 100),
+                    "expand": "version,history",
+                },
+            ) or {}
+        except AtlassianError as exc:
+            if not self._is_gone(exc):
+                raise
+            return self._confluence_blogposts_v2(space_key, limit=limit)
         posts = list(data.get("results") or [])
 
         def created_key(p: dict) -> str:
@@ -1026,11 +1091,74 @@ class AtlassianClient:
         posts.sort(key=created_key, reverse=True)
         return posts
 
+    def _confluence_blogposts_v2(self, space_key: str, *, limit: int = 100) -> list[dict]:
+        space = self.confluence_space(space_key)
+        space_id = (space or {}).get("id")
+        if not space_id or limit <= 0:
+            return []
+        posts: list[dict] = []
+        seen_ids: set[str] = set()
+        url: str | None = self.confluence_v2_base + f"spaces/{space_id}/blogposts"
+        params: dict[str, Any] | None = {
+            "limit": min(limit, 100),
+            "sort": "-created-date",
+        }
+        for _ in range(20):
+            if not url or len(posts) >= limit:
+                break
+            data = self._request("GET", url, params=params) or {}
+            for item in data.get("results") or []:
+                cid = str(item.get("id") or "")
+                if not cid or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                created_at = item.get("createdAt") or ""
+                posts.append({
+                    "id": cid,
+                    "type": "blogpost",
+                    "title": item.get("title"),
+                    "version": item.get("version") or {},
+                    "authorId": item.get("authorId"),
+                    "spaceId": item.get("spaceId"),
+                    "createdDate": created_at,
+                    "history": {"createdDate": created_at},
+                    "_links": item.get("_links") or {},
+                })
+                if len(posts) >= limit:
+                    break
+            url = self._v2_next_url(data)
+            params = None
+        return posts[:limit]
+
     def confluence_attachments(self, page_id: str | int) -> list[dict]:
-        data = self._request(
-            "GET", self.confluence_base + f"content/{page_id}/child/attachment"
-        ) or {}
-        return list(data.get("results") or [])
+        try:
+            data = self._request(
+                "GET", self.confluence_base + f"content/{page_id}/child/attachment"
+            ) or {}
+            return list(data.get("results") or [])
+        except AtlassianError as exc:
+            if not self._is_gone(exc):
+                raise
+            return self._confluence_attachments_v2(page_id)
+
+    def _confluence_attachments_v2(self, page_id: str | int) -> list[dict]:
+        pid = str(page_id)
+        for kind in ("pages", "blogposts"):
+            url: str | None = self.confluence_v2_base + f"{kind}/{pid}/attachments"
+            params: dict[str, Any] | None = {"limit": 100}
+            data = self._request("GET", url, params=params, allow_404=True)
+            if data is None:
+                continue
+            results: list[dict] = list(data.get("results") or [])
+            url = self._v2_next_url(data)
+            for _ in range(19):
+                if not url:
+                    break
+                nxt_data = self._request("GET", url) or {}
+                results.extend(nxt_data.get("results") or [])
+                url = self._v2_next_url(nxt_data)
+            return results
+        return []
 
     def confluence_download(
         self, download_path: str, *, dest: str | Path
@@ -1068,7 +1196,28 @@ class AtlassianClient:
         url = self.confluence_base + "content"
         if dry_run:
             return {"dry_run": True, "method": "POST", "url": url, "payload": payload}
-        return self._request("POST", url, json_body=payload)
+        try:
+            return self._request("POST", url, json_body=payload)
+        except AtlassianError as exc:
+            if not self._is_gone(exc):
+                raise
+            space = self.confluence_space(space_key)
+            space_id = (space or {}).get("id")
+            if not space_id:
+                raise AtlassianError(
+                    f"스페이스를 찾을 수 없습니다: {space_key}", status=404
+                ) from exc
+            v2_payload: dict[str, Any] = {
+                "spaceId": str(space_id),
+                "status": "current",
+                "title": title,
+                "body": {"representation": "storage", "value": body_html},
+            }
+            if parent_id:
+                v2_payload["parentId"] = str(parent_id)
+            return self._request(
+                "POST", self.confluence_v2_base + "pages", json_body=v2_payload
+            )
 
     def confluence_update_content_v2(
         self,
@@ -1162,7 +1311,18 @@ class AtlassianClient:
         url = self.confluence_base + f"content/{page_id}"
         if dry_run:
             return {"dry_run": True, "method": "DELETE", "url": url}
-        self._request("DELETE", url)
+        try:
+            self._request("DELETE", url)
+        except AtlassianError as exc:
+            if not self._is_gone(exc):
+                raise
+            pid = str(page_id)
+            try:
+                self._request("DELETE", self.confluence_v2_base + f"pages/{pid}")
+            except AtlassianError as exc2:
+                if exc2.status != 404:
+                    raise
+                self._request("DELETE", self.confluence_v2_base + f"blogposts/{pid}")
         return {"ok": True, "deleted": str(page_id)}
 
     # ------------------------------------------------------------------

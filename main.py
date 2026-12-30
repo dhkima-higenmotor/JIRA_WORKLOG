@@ -2723,7 +2723,7 @@ class JiraWorklogGUI(tk.Tk):
 
     def on_weekly(self):
         try:
-            weekly_script = Path("weekly/weekly.py")
+            weekly_script = Path(__file__).resolve().parent / "weekly" / "weekly.py"
             if weekly_script.exists():
                 subprocess.Popen([sys.executable, str(weekly_script)])
             else:
